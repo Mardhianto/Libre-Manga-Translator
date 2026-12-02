@@ -390,6 +390,11 @@
                   </span>
                 </div>
               {/if}
+              {#if log.vision}
+                <div class="col-span-2 text-[10px] font-mono text-cyan-400">
+                  Vision{#if log.visionBatches} · {log.visionBatches} batches{/if}
+                </div>
+              {/if}
               {#if log.gate}
                 <div
                   class="col-span-2 text-[10px] font-mono text-zinc-500"

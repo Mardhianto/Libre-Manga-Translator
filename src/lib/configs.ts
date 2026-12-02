@@ -52,6 +52,8 @@ export interface LlmModelOption {
   weightMb: number;
   /** Adapter feature WebLLM checks before loading (see `ShaderF16SupportError`). */
   requiresFeature?: LlmRequiredFeature;
+  /** True when the model accepts image input (`ModelType.VLM` upstream). */
+  vision?: boolean;
 }
 
 export const DefaultConfig = {
@@ -120,6 +122,8 @@ export const DefaultConfig = {
   serverMaxOutputTokens: 4096,
   serverMaxRetries: 1,
   serverRetryDelayMs: 2000,
+  /** API server model accepts image input (user-declared; no metadata). */
+  serverVision: false,
 
   /**
    * Gemini is a shared cloud endpoint that answers 503 "high demand" and 429
@@ -187,6 +191,8 @@ export const DefaultConfig = {
   gateLabelsPath: "osd_labels.json",
 
   llmTemperature: 0.3,
+  /** Local WebLLM model accepts image input (requires a VLM in `llmModels`). */
+  llmVision: false,
   minTranslations: 5, // number of translations per series before resetting context
 
   geminiModels: [
@@ -232,6 +238,9 @@ export const DefaultConfig = {
       desc: "Ultra-compact — low memory, quick responses.",
       vram: "~1.6 GB",
       weightMb: 426,
+      // Vision by design: the Qwen3.5 family is vision-capable; the
+      // installed WebLLM 0.2.86 record has no model_type for this entry yet.
+      vision: true,
     },
     {
       id: "gemma-2-2b-jpn-it-q4f16_1-MLC",
@@ -247,6 +256,7 @@ export const DefaultConfig = {
       desc: "Balanced — speed and quality for most manga.",
       vram: "~2.3 GB",
       weightMb: 1032,
+      vision: true,
     },
     {
       id: "Hermes-3-Llama-3.2-3B-q4f16_1-MLC",
@@ -261,6 +271,7 @@ export const DefaultConfig = {
       desc: "Good — better reasoning for more complex manga.",
       vram: "~3.9 GB",
       weightMb: 2280,
+      vision: true,
     },
     {
       id: "Phi-4-mini-instruct-q4f16_1-MLC",
@@ -270,11 +281,20 @@ export const DefaultConfig = {
       weightMb: 2079,
     },
     {
+      id: "Phi-3.5-vision-instruct-q4f16_1-MLC",
+      label: "Phi-3.5-vision",
+      desc: "Vision — reads bubble crops and translates them directly, skipping OCR.",
+      vram: "~4.5 GB",
+      weightMb: 2641,
+      vision: true,
+    },
+    {
       id: "Qwen3.5-9B-q4f16_1-MLC",
       label: "Qwen3.5-9B",
       desc: "Best quality — needs a GPU with 8 GB+ VRAM.",
       vram: "~6.4 GB",
       weightMb: 4827,
+      vision: true,
     },
   ] satisfies LlmModelOption[],
   // Per-model ChatConfig overrides merged onto each model's downloaded
@@ -406,4 +426,9 @@ export function normalizeLlmModel(id: string | null | undefined): string {
     return id;
   }
   return DefaultConfig.llmModels[0].id;
+}
+
+/** True only for the known models whose upstream `model_type` is a VLM. */
+export function modelSupportsVision(id: string | null | undefined): boolean {
+  return DefaultConfig.llmModels.some((m) => m.id === id && m.vision === true);
 }

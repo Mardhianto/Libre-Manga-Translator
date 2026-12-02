@@ -43,8 +43,9 @@ Developer-facing details for Libre Manga Translator: models, settings, pipeline 
 | On-device OCR | PaddleOCR ONNX (`~90 MB` Latin + Chinese/Japanese packs, multilingual default), PP-OCRv6 Manga ONNX (`~21 MB`, Japanese-only manga fine-tune), Manga-OCR ONNX (`~460 MB`, Japanese flagship), or Pororo OCR ONNX (`~74 MB`, Korean specialist) |
 | Inpainting | Fast model-free engine ladder (Rung 0: Planar fill, Rung 1: Bilateral denoise, Rung 2: Telea) + independent Quality mode (standalone neural LaMa redraw, `~207 MB`, with Fast ladder fallback) |
 | Local translation | [WebLLM](https://webllm.mlc.ai/) (Llama-3.2-1B / Qwen3.5-0.8B / Gemma2-2B-JPN / Qwen3.5-2B / Hermes-3-3B / Qwen3.5-4B / Phi-4-mini / Qwen3.5-9B) |
-| Cloud translation | Gemini API via REST |
-| API Mode backends | Ollama (native `/api/chat` with dynamic `num_ctx`), LM Studio (`/v1`), OpenAI-compatible |
+| Local vision translation | [WebLLM](https://webllm.mlc.ai/) Phi-3.5-vision or the Qwen3.5 family (VLMs, MLC weights) — opt-in; see [Model Vision Input](#model-vision-input-local--api) |
+| Cloud translation | Gemini API via REST (always image-based, unchanged) |
+| API Mode backends | Ollama (native `/api/chat` with dynamic `num_ctx`), LM Studio (`/v1`), OpenAI-compatible; vision images via OpenAI-compatible `image_url` parts (opt-in) |
 | Storage | WXT storage (wraps chrome.storage); model weights in browser cache (see below) |
 | Build | Bun + WXT |
 | License (program) | AGPL-3.0-or-later (see `LICENSE`; weights on-demand per upstream license) |
@@ -79,11 +80,18 @@ OCR + Translation in one call"]
 OCR engine on-device (Paddle / PP-OCRv6 Manga / Manga-OCR, CPU/WASM)"]
     Mode -->|API| OCR
 
-    OCR --> Raw[Raw Text per Bubble]
+    OCR --> Vision{Model Vision Input?}
+    Vision -->|Local| VisionLocal["Vision: per-box crops (2/req),
+model returns sourceTexts — OCR + gate skipped"]
+    Vision -->|API| VisionAPI["Vision: per-box crops (6/req),
+model returns sourceTexts — OCR + gate skipped"]
+    Vision -->|no| Raw[Raw Text per Bubble]
     Raw --> Ctx["Series Context
 title + summary + dictionary
 + last 5 translations"]
     Ctx --> LLM{LLM Backend?}
+    VisionLocal --> LLM
+    VisionAPI --> LLM
 
     LLM -->|Local| WebLLM["WebLLM - Llama-3.2-1B / Qwen3.5 / Gemma2-JPN
 GPU accelerated where WebLLM supports it"]
@@ -109,7 +117,9 @@ detect (RT-DETR / ComicTextDetector) → refine regions (merge/size)
 Mode determines the translate step:
 
 - **Local** (stored id `webgpu`) → `textRecognise()` → `translateLocal()` (WebLLM Qwen3 in-browser)
+- **Local vision** (Local + `llmVision` + selected model `vision: true`) → `translateLocalVision()` (per-box crops, OCR + gate skipped)
 - **api** → `textRecognise()` → `translateWithServer()` (HTTP to external server)
+- **api vision** (API + `local:server-vision`) → `translateWithServerVision()` (per-box crops over HTTP, OCR + gate skipped)
 - **gemini** → `translateWithGemini()` (the whole page image — numbered boxes drawn over it, downscaled to ≤1024 px, JPEG q0.75 — to Google; no OCR and no gate)
 
 `"webgpu"` is a persisted storage value, not a display string: `DefaultConfig.modes` in `src/lib/configs.ts` carries `id: "webgpu", label: "Local"`, and every UI surface reads the label. Renaming the id would strand existing installs' settings, so the id stays and only the label changed. The name never claimed that every stage uses the GPU — see [What runs on GPU](#what-runs-on-gpu).
@@ -122,14 +132,40 @@ The branch is in `src/entrypoints/offscreen/main.ts`. Detection, inpainting and 
 |---|---|---|---|
 | Bubble detection (RT-DETR / CTD) | runs | runs | runs |
 | Interactive box review | runs unless *Skip bbox refining* / *Auto-translate* | runs unless *Skip bbox refining* / *Auto-translate* | **skipped** when boxes were found (opens only on zero detections); *Refine Boxes* reopens it |
-| Script gate | runs | runs | **does not run** |
-| OCR (`textRecognise()`) | runs | runs | **does not run** |
-| Translation | `translateLocal()` (WebLLM) | `translateWithServer()` (text only) | `translateWithGemini()` (page image) |
-| Source text the renderer sees | OCR output | OCR output | Gemini's own transcript |
-| SFX / non-speech protection | gate + box review | gate + box review | **none on the first request**; delete SFX boxes via *Refine Boxes*, then re-translate |
+| Script gate | runs (**skipped in Local/API vision mode**) | runs (**skipped in Local/API vision mode**) | **does not run** |
+| OCR (`textRecognise()`) | runs (**skipped in Local/API vision mode**) | runs (**skipped in Local/API vision mode**) | **does not run** |
+| Translation | `translateLocal()` (WebLLM) / `translateLocalVision()` (vision mode) | `translateWithServer()` (text only) / `translateWithServerVision()` (vision mode) | `translateWithGemini()` (page image) |
+| Source text the renderer sees | OCR output / model's `sourceTexts` transcripts (vision mode) | OCR output / model's `sourceTexts` transcripts (vision mode) | Gemini's own transcript |
+| SFX / non-speech protection | gate + box review / none on the first request (vision mode returns `""` for crops with no readable text) | gate + box review / none on the first request (vision mode returns `""` for crops with no readable text) | **none on the first request**; delete SFX boxes via *Refine Boxes*, then re-translate |
 | Inpaint / typeset | runs | runs | runs |
 
-Consequences the UI must state rather than imply: Gemini's Debug Panel reports the gate as `off` because nothing gated, **Vision › OCR** settings do not apply in Gemini mode, and a Gemini page has no sound-effect protection on its first request — every detected box is numbered and sent, so SFX boxes must be removed via *Refine Boxes* and the page re-translated.
+Consequences the UI must state rather than imply: Gemini's Debug Panel reports the gate as `off` because nothing gated; in Local/API vision mode the Debug Panel reports the gate as `off` as well and shows the batch sizes in **visionBatches** (2 Local / 6 API); **Vision › OCR** settings (engine, min confidence, language gate) do not apply in Gemini or vision mode; and a Gemini or vision-mode page has no sound-effect protection on its first request — every detected box is numbered/read by the model, so SFX boxes must be removed via *Refine Boxes* and the page re-translated.
+
+## Model Vision Input (Local & API)
+
+Two opt-in paths let the model read cropped speech bubbles instead of OCR text (Gemini is unchanged and always image-based):
+
+- **Local vision** — the **Enable Vision Mode** checkbox (`sync:llm-vision`), enabled for models whose metadata marks them vision-capable (`modelSupportsVision()` in `src/lib/configs.ts`; the shipped Phi-3.5-vision entry and the Qwen3.5 family entries — 0.8B/2B/4B/9B — carry `vision: true`; the installed `@mlc-ai/web-llm@0.2.86` reports `model_type: 2` / `ModelType.VLM` for Phi-3.5-vision, while the Qwen3.5 records carry no `model_type` — user-confirmed, see the comments in `src/lib/configs.ts`). A stale setting (selected Local model without vision) fails with: `Selected Local model cannot read images. Choose Phi-3.5-vision or a Qwen3.5 model to enable this, or turn off “Enable Vision Mode”.`
+- **API vision** — user-declared only: the **Enable Vision Mode** checkbox in the API panel (`local:server-vision`; DefaultConfig field `serverVision`), off by default — "Sends bubble crops to your server instead of OCR text"; there is no model metadata for arbitrary servers, so LMT never turns it on.
+
+When vision is on for a page: detection runs unchanged → OCR and the script gate are skipped → each detected box is cropped from the page image and batched → the model reads the text in each crop and returns translations plus its own transcripts → `mergeVisionResults()` (`src/lib/vision/merge.ts`) reassembles results in bbox order → inpaint → typeset with the model's transcripts as `sourceTexts`. Nothing annotated and no whole page is ever sent.
+
+| | Local vision | API vision |
+|---|---|---|
+| Batch | 2 crops per request | 6 crops per request |
+| Crop max edge | 512 px | 768 px |
+| Padding / JPEG | 0.06 / q0.85 | 0.06 / q0.85 |
+| Transport | WebLLM `{ type: "image_url", image_url: { url } }` parts | OpenAI/LM Studio data URLs; Ollama native gets raw base64 |
+
+Invalid or zero-area crops emit a 48×48 blank white JPEG instead of an empty URL (documented deviation). Prompts are `buildVisionTranslationPrompts()` (`src/lib/prompts.ts`, `PROMPT_VERSION = 2`); the model returns a `sourceTexts` transcript per box, validated by `validateTranslationResult()` as `sourceTexts`.
+
+Shared response contract (both backends): `ocrFailures` is omitted from content, `gateSkip` is `null[]`, the gate is `{ mode: "off", checked: 0, skipped: 0, unavailable: false }`, `timing` has only `translate`; `sourceTexts` are the model's transcripts.
+
+Failure policy: one correction retry per batch; a batch still failing fails the whole page; a partial page is never cached. The vision cache fingerprint is `local:server-vision` (API) and `sync:llm-vision` (Local); pre-vision fingerprints miss because `vision` is undefined. API backends returning 400/422 for image-bearing requests append the hint ` — is the selected model vision-capable?` to the error.
+
+Debug: the Debug Panel shows **visionBatches** (literal sizes 2 Local / 6 API) for Local/API runs; Gemini debug shows `vision: true` (its page image is always sent).
+
+Deviation (noted): the optional `releaseOcrEngines()` / `releaseGate()` mitigation on Local vision failure was skipped because nothing OCR/gate ran in vision mode.
 
 Shared prompts live in `src/lib/prompts.ts` (`buildTranslationPrompts`, `buildSiteRulePrompts`), used by both `webllm.ts` and `server/main.ts`. The offscreen document (`src/entrypoints/offscreen/main.ts`) switches on `currentMode` and serves `OFFSCREEN_*` handlers (WebGPU probe, model prefetch, inpainting). Background (`src/entrypoints/background/index.ts`) forwards messages and handles `TEST_BACKEND`, resumable downloads (`DOWNLOAD_START` / `DOWNLOAD_PAUSE` / `DOWNLOAD_DISCARD`, live `MODEL_DOWNLOAD_PROGRESS` to extension pages plus content-script tabs, real `GET_ACTIVE_DOWNLOADS`), `GET_MODEL_STATUSES`, `GPU_STATE_CHANGED` / `CHECK_WEBGPU_SUPPORT`, and `PROXY_IMAGE` (SSRF-gated, see below). Legacy `PREFETCH_MODEL` / `START_MODEL_DOWNLOAD` remain as fire-and-forget cache warmers.
 
@@ -241,7 +277,7 @@ Before translating, each region is checked against the source language: a lightw
 ## Security Hardening
 
 - **SSRF-gated image proxy:** `PROXY_IMAGE` validates every URL with `isAllowedImageUrl()` (`src/lib/security.ts`) — `http(s)` allowlist only; rejects embedded credentials, loopback/local hostnames, RFC1918 private IPs, link-local/cloud-metadata ranges, integer/hex IP bypasses, and internal schemes; `data:`/`blob:` never proxied from background. Self-check: `bun run check` via `scripts/security-selfcheck.ts`.
-- **Strict translation schemas:** `validateTranslationResult(raw, expectedCount)` (`src/lib/server/validator.ts`) coerces every `translations` item to a string and heals count drift — short arrays are padded with `""`, extras truncated — so one merged-away bubble cannot fail a whole page; `sourceTexts`/`context` are validated when present. `maskUntranslated` applies a 0.15 threshold to catch single-character Japanese leaks and kana remnants. A single-round targeted correction pass (`src/lib/server/correction.ts`) re-translates untranslated boxes while protecting already-valid translations (`keepBetterTranslation`). Pass `{ strict: true }` to throw on mismatch instead. Wired into `translateWithServer`, `translateLocal` (with null-content guard), and `translateWithGemini`. Self-check: `scripts/validator-selfcheck.ts` (`bun run check:validator`).
+- **Strict translation schemas:** `validateTranslationResult(raw, expectedCount)` (`src/lib/server/validator.ts`) coerces every `translations` item to a string and throws a typed `TranslationValidationError` on count/shape mismatch (the validator never pads or truncates), so a mismatched page fails loudly; `sourceTexts`/`context` are validated when present. `maskUntranslated` applies a 0.15 threshold to catch single-character Japanese leaks and kana remnants. A single-round targeted correction pass (`src/lib/server/correction.ts`) re-translates untranslated boxes while protecting already-valid translations (`keepBetterTranslation`). Pass `{ strict: true }` to throw on mismatch instead. Wired into `translateWithServer`, `translateLocal` (with null-content guard), and `translateWithGemini`. Self-check: `scripts/validator-selfcheck.ts` (`bun run check:validator`).
 - **SHA-256 download integrity:** known-hash manifest (`src/lib/manifests/hashes.ts`) verified in `downloadArtifactHF` (`src/lib/utils.ts`) via Web Crypto; mismatch evicts the cache entry and aborts session creation. Resumable streams (`streamArtifactToCache`) additionally refuse to cache any stream ending short of its advertised length, keeping the partial for Resume instead. Self-check: `scripts/hashes-selfcheck.ts`.
 
 ## Auto-Translate Engine
@@ -255,7 +291,7 @@ Auto-translate resilience:
 
 ## Page Cache & Fingerprinting
 
-Page cache fingerprints (`src/lib/cache/page-cache.ts`, `PageCacheFingerprint`) hash key translation pipeline parameters (`sourceLang`, `targetLang`, `ocrEngine`, `ocrMinConfidence`, `detectionModel`, `llmModel`, `temperature`, `promptVersion`). Changes to any setting invalidate previously cached translations on read. UI: re-translate toolbar button in `OverlayToolbar.svelte`, `lmt:settings-changed` listener, and a "Clear page cache" management panel in `PageCacheSettings.svelte`.
+Page cache fingerprints (`src/lib/cache/page-cache.ts`, `PageCacheFingerprint`) hash key translation pipeline parameters (`sourceLang`, `targetLang`, `ocrEngine`, `ocrMinConfidence`, `detectionModel`, `llmModel`, `temperature`, `promptVersion`) plus the vision flags (`vision`: Gemini `true`; API `local:server-vision`; Local `sync:llm-vision` — pre-vision fingerprints miss because `vision` is undefined). Changes to any setting invalidate previously cached translations on read. Vision pages themselves are never cached partial: see [Model Vision Input](#model-vision-input-local--api). UI: re-translate toolbar button in `OverlayToolbar.svelte`, `lmt:settings-changed` listener, and a "Clear page cache" management panel in `PageCacheSettings.svelte`.
 
 ## Request Retry & Backoff Architecture
 
@@ -313,7 +349,7 @@ src/
     content/debug.ts     # Ring-buffer debug logger (OCR/text/timing only, no images)
     content/auto-translate.ts       # Viewport/mutation observers + sequential queue
     content/translation-registry.ts # Strict per-image status registry (idle/pending/done)
-    offscreen/           # Isolated document: detection, OCR, gate, LLM inference, inpainting (OFFSCREEN_* handlers)
+    offscreen/           # Isolated document: detection, OCR, gate, LLM inference, inpainting, vision branches (OFFSCREEN_* handlers)
     popup/               # Extension popup (Home + Settings tabs, 360x540)
     setup/               # Onboarding flow shown on first install (modular steps/ wizard, opt-in per-step downloads via the background manager)
 
@@ -342,9 +378,10 @@ src/
     inpaint/             # Fast ladder + Quality LaMa-first: mask fit, ring stats, planar fill, denoise, LaMa, Telea, decline metric
     ocr/                 # main.ts (coordinator) + types.ts + paddle.ts + manga-ocr.ts + pororo.ts + utils.ts + accounting.ts
     prompts.ts           # Shared prompt builders for all backends
-    server/              # API Mode: schemas.ts (openai/lmstudio/ollama bodies) + prompt-budget.ts + validator.ts + correction.ts + main.ts
+    server/              # API Mode: schemas.ts (openai/lmstudio/ollama bodies) + prompt-budget.ts + validator.ts + correction.ts + main.ts (translateWithServerVision: vision mode)
     utils.ts             # Canvas painting, text fitting, bbox math, cache hashing, SHA-256-verified HF download
-    webllm.ts            # WebLLM loader and translation interface (validated output)
+    vision/              # Model vision input: crops.ts (per-box crops, batch sizes 2/6) + merge.ts (mergeVisionResults + diagnostics)
+    webllm.ts            # WebLLM loader and translation interface (validated output) (+ translateLocalVision: vision mode)
 
 scripts/
   inpaint-selfcheck.ts   # Inpaint ladder self-check (no framework)
@@ -420,6 +457,7 @@ the `LICENSE` appendix.
 | OCR (Korean specialist) | Pororo OCR BrainOCR ONNX by Kakao Brain / ogkalu ([Hugging Face](https://huggingface.co/ogkalu/pororo)) | Kakao Brain / ogkalu | Apache-2.0 | ~74 MB |
 | Inpaint redraw (Quality mode, opt-in) | `lama-manga-dynamic.onnx` by ogkalu / dreMaz / advimman ([Hugging Face](https://huggingface.co/ogkalu/lama-manga-onnx-dynamic)) | ogkalu / dreMaz | MIT | ~207 MB |
 | Local translation | WebLLM (MLC-AI): Llama-3.2-1B (Llama 3.2 Community) / Qwen3.5-0.8B, 2B, 4B, 9B (Apache-2.0) / Gemma2-2B-JPN (Gemma Terms of Use) / Hermes-3-3B (Llama 3.2 Community) / Phi-4-mini (MIT) | MLC-AI | see per-model licence | 0.4–4.8 GB |
+| Local vision translation (opt-in) | Phi-3.5-vision-instruct and the Qwen3.5 family via `@mlc-ai/web-llm` (MLC-AI; VLMs — Phi reports `model_type: 2`; Qwen3.5 records lack `model_type` upstream, flagged by product decision) | see per-model licence | see Local translation row |
 
 > All the Model Resources is never bundled — weights download only when the
 > user explicitly selects that detector, straight from the upstream public

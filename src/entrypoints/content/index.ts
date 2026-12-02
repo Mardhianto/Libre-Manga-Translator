@@ -11,7 +11,7 @@ import * as Registry from "./translation-registry";
 import { mount, unmount } from "svelte";
 import { ShadowRootContentScriptUi, storage } from "#imports";
 import { getSiteRule, resolveActiveSiteRule } from "@/lib/adapters";
-import { DefaultConfig, normalizeDetectionModel, resolveLangGroup } from "@/lib/configs";
+import { DefaultConfig, modelSupportsVision, normalizeDetectionModel, resolveLangGroup } from "@/lib/configs";
 import { logDebugEntry, updateDebugEntry } from "./debug";
 import {
   createImageObservers,
@@ -209,6 +209,8 @@ export default defineContentScript({
       "local:server-model",
       "sync:gemini-model",
       "sync:current-mode",
+      "sync:llm-vision",
+      "local:server-vision",
     ] as const;
 
     const unwatchFns = WATCHED_SETTINGS.map((key) =>
@@ -523,6 +525,8 @@ export default defineContentScript({
                     "sync:detection-model",
                     "sync:llm-model",
                     "local:server-model",
+                    "sync:llm-vision",
+                    "local:server-vision",
                   ]);
                   const cfg = Object.fromEntries(
                     cfgItems.map((i) => [i.key, i.value]),
@@ -577,6 +581,24 @@ export default defineContentScript({
                     ),
                     llmModel: (cfg["sync:llm-model"] as string | undefined) ?? undefined,
                     serverModel: (cfg["local:server-model"] as string | undefined) ?? undefined,
+                    // Which path this page actually used: a Local flag without
+                    // a vision-capable model is not effective, and Gemini is
+                    // always image-based.
+                    vision:
+                      curMode === "gemini"
+                        ? true
+                        : curMode === "api"
+                          ? Boolean(
+                              cfg["local:server-vision"] ??
+                                DefaultConfig.serverVision,
+                            )
+                          : Boolean(
+                              cfg["sync:llm-vision"] ??
+                                DefaultConfig.llmVision,
+                            ) &&
+                            modelSupportsVision(
+                              cfg["sync:llm-model"] as string | undefined,
+                            ),
                   };
 
                   // ── Batch the remaining runtime keys for the message payload ──
@@ -595,6 +617,8 @@ export default defineContentScript({
                     "local:server-num-ctx",
                     "local:server-disable-thinking",
                     "sync:script-gate",
+                    "sync:llm-vision",
+                    "local:server-vision",
                   ]);
                   const runtime = Object.fromEntries(
                     runtimeItems.map((i) => [i.key, i.value]),
@@ -620,6 +644,8 @@ export default defineContentScript({
                         DefaultConfig.ocrEngine,
                       llmModel: runtime["sync:llm-model"] as string | undefined,
                       llmTemperature: runtime["sync:llm-temperature"] as number | undefined,
+                      llmVision: runtime["sync:llm-vision"] as boolean | undefined,
+                      serverVision: runtime["local:server-vision"] as boolean | undefined,
                       serverHost: runtime["local:server-host"] as string | undefined,
                       serverSchema: runtime["local:server-schema"] as string | undefined,
                       serverModel: runtime["local:server-model"] as string | undefined,
@@ -652,6 +678,7 @@ export default defineContentScript({
                         mode: curMode,
                         version: debugCtx.version,
                         device: debugCtx.device,
+                        vision: debugCtx.vision,
                         sourceLang: srcLang,
                         targetLang: tgtLang,
                         langGroup: debugCtx.langGroup,
@@ -719,6 +746,16 @@ export default defineContentScript({
                       version: debugCtx.version,
                       device: debugCtx.device,
                       backend: curMode === "webgpu" ? backend : undefined,
+                      vision: debugCtx.vision,
+                      // Gemini's whole-page image is not batched; Local/API
+                      // send the crops in fixed-size groups.
+                      visionBatches:
+                        debugCtx.vision && curMode !== "gemini"
+                          ? Math.ceil(
+                              bboxes.length /
+                                (curMode === "webgpu" ? 2 : 6),
+                            )
+                          : undefined,
                       gate: gate
                         ? {
                             mode: gate.mode,

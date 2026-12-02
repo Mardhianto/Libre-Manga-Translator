@@ -1,5 +1,5 @@
 import { describe, it, expect } from "bun:test";
-import { prebuiltAppConfig } from "@mlc-ai/web-llm";
+import { ModelType, prebuiltAppConfig } from "@mlc-ai/web-llm";
 import { DefaultConfig, resolveLangGroup } from "../../src/lib/configs";
 import { llmAppConfig } from "../../src/lib/llm-engine";
 
@@ -25,12 +25,53 @@ describe("Local LLM model list ↔ installed WebLLM", () => {
     }
   });
 
-  it("only advertises models WebLLM can actually reload (no VLM/embedding)", () => {
+  it("only advertises chat models WebLLM can reload (LLM or VLM)", () => {
     for (const model of DefaultConfig.llmModels) {
       const rec = prebuilt.get(model.id)!;
-      // ModelType.LLM === 0; VLM/embedding would need a different call shape.
-      expect(rec.model_type ?? 0, `${model.id} is not a plain LLM`).toBe(0);
+      const type = rec.model_type ?? ModelType.LLM;
+      expect(
+        [ModelType.LLM, ModelType.VLM],
+        `${model.id} is not a chat model (model_type=${type})`,
+      ).toContain(type);
     }
+  });
+
+  // The Qwen3.5 family is vision-capable by product decision: the user
+  // confirmed the family accepts image crops, so LMT offers `vision: true`
+  // even where the installed WebLLM 0.2.86 records have no model_type for
+  // these entries (see configs.ts comments).
+  const VISION_BY_DESIGN = new Set([
+    "Qwen3.5-0.8B-q4f16_1-MLC",
+    "Qwen3.5-2B-q4f16_1-MLC",
+    "Qwen3.5-4B-q4f16_1-MLC",
+    "Qwen3.5-9B-q4f16_1-MLC",
+  ]);
+
+  it("marks exactly the upstream VLM rows as vision-capable", () => {
+    // The checkbox must follow upstream metadata, not a label guess: a VLM
+    // offered without `vision` can never be opted into, and a text-only model
+    // offered with it would be sent image parts WebLLM cannot read. The
+    // Qwen3.5 family is the documented by-design exception.
+    for (const model of DefaultConfig.llmModels) {
+      const rec = prebuilt.get(model.id)!;
+      const byDesign = VISION_BY_DESIGN.has(model.id);
+      expect(
+        model.vision === true,
+        `${model.id}: vision=${model.vision ?? false} (by-design=${byDesign}) but upstream model_type=${
+          rec.model_type ?? ModelType.LLM
+        }`,
+      ).toBe(rec.model_type === ModelType.VLM || byDesign);
+    }
+  });
+
+  it("keeps Phi-3.5-vision selectable", () => {
+    expect(
+      DefaultConfig.llmModels.some(
+        (model) =>
+          model.vision === true &&
+          prebuilt.get(model.id)?.model_type === ModelType.VLM,
+      ),
+    ).toBe(true);
   });
 
   it("overrides applied by llmAppConfig keep every record addressable", () => {

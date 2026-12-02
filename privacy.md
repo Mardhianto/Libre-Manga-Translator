@@ -1,7 +1,7 @@
 # Privacy Policy
 
 **Effective Date:** September 16, 2026
-**Last Updated:** October 24, 2026
+**Last Updated:** December 2, 2026
 
 This Privacy Policy describes how Libre Manga Translator ("LMT," "the Extension," "we," "us," or "our") handles information when you install and use the LMT browser extension across supported platforms, including Chromium-based browsers (Chrome, Edge, Brave) and Mozilla Firefox. Please read it carefully before using the Extension.
 
@@ -39,9 +39,9 @@ All of the following processing occurs exclusively within your browser's sandbox
 - **Inpainting & Redraw:** Fast engine ladder (planar fill, bilateral denoise, Telea fast-marching) with automatic quality-gated escalation removes text from speech bubbles on-device before rendering translations. An optional Quality mode runs a local LaMa neural-redraw pass first per region, and an optional "Always Inpaint" setting guarantees text removal without leaving raw text behind. All inpainting and redraw math runs entirely locally.
 - **Multi-layer visual editing:** The interactive in-canvas editor allows layer switching (Raw Scan, Cleaned Scan, and Result Scan), drawing inpaint patches, and restoring original art. All patch manipulation and composite rendering happen completely in-memory on the client canvas.
 - **Translation inference:**
-  - **Chrome builds:** WebLLM loads a local language model (Gemma3-1B, Qwen3.5-2B, or Qwen3.5-4B) into memory and performs inference using your device's GPU via WebGPU.
+  - **Chrome builds:** WebLLM loads a local language model (Gemma3-1B, Qwen3.5-2B, or Qwen3.5-4B) into memory and performs inference using your device's GPU via WebGPU. An optional vision-capable local model (Phi-3.5-vision or the Qwen3.5 family) can instead read cropped speech-bubble images on-device when you enable **Enable Vision Mode** and select it.
   - **Firefox builds:** wllama loads local GGUF models (such as Qwen3.5-4B or Tiny Aya Global) into memory and performs inference using WebAssembly / WebGPU on-device.
-  - In both browser environments, no prompt text, OCR text, or translation output is ever transmitted to any external endpoint.
+  - In both browser environments, no prompt text, OCR text, image crops, or translation output is ever transmitted to any external endpoint. Local vision crops are decoded and consumed entirely in the offscreen document.
 - **Result rendering:** Translated text is painted onto the inpainted page using a canvas overlay that exists only in your browser tab.
 - **Image intake:** Cross-origin or hotlink-protected page images may be re-fetched by the Extension's background worker (with the page URL as Referer, gated by an SSRF allowlist rejecting internal addresses) so they can be decoded for on-device inference. The fetched bytes stay in your browser; no image content is sent anywhere else.
 
@@ -97,12 +97,14 @@ LMT offers an optional API Mode that connects to a self-hosted or third-party LL
 When API Mode is active and you confirm a translation, the following data is sent directly from your browser to your configured LLM server:
 
 - **Extracted text:** OCR results (text extracted from detected speech bubbles via PaddleOCR running on-device) are sent to your LLM server for translation. The raw page image is never transmitted in API Mode.
+- **Optional vision crops:** If you have opted in (the **Enable Vision Mode** setting, stored as `local:server-vision`, off by default), cropped speech-bubble images — downscaled to ≤768 px and saved as JPEG — are sent instead of the OCR text. You must confirm this yourself; LMT never turns this on.
 - **Series context:** Any title, summary, or custom dictionary entries you have set for the active series in the popup Glossary or sidebar Render tab.
 - **Translation prompt:** A structured prompt requesting translation from the source language to the target language.
 
 ### What is not transmitted in API Mode
 
-- **Raw manga images:** The original page image and inpainted image are processed entirely on-device. Only extracted text is sent to your LLM server.
+- **Raw manga images:** The original page image and inpainted image are processed entirely on-device. Only extracted text is sent to your LLM server (or the bubble-crop images described above, if you opted in).
+- **Vision crops, by default:** In the default text-only mode, no images — neither crops nor the annotated page — are sent. Gemini's annotated image applies only to Gemini Mode, never to API Mode.
 - **Your API key (if configured):** If you configure an API key for your self-hosted server, it is stored locally in the Extension's storage and is sent only to your configured server endpoint. It is never transmitted to LMT's servers or any other third party.
 
 ### Third-party server data practices
@@ -119,7 +121,7 @@ You are solely responsible for configuring your server endpoint, managing any AP
 
 The Extension stores certain data locally in your browser using the `chrome.storage` API (or its Firefox equivalent). This data never leaves your device unless you explicitly use Gemini Mode or API Mode as described in Sections 3 and 4. Locally stored data includes:
 
-- **Extension settings:** Your selected operating mode (Local, Gemini, or API), model selections (detection, OCR engine, LLM), confidence thresholds, font selection, server configuration (API Mode), inpainting method preference (Fast/Quality), always-inpaint toggle, language-gate toggle, auto-translate and skip-refining toggles. No telemetry or data-sharing toggle exists — there is nothing to opt out of.
+- **Extension settings:** Your selected operating mode (Local, Gemini, or API), model selections (detection, OCR engine, LLM), confidence thresholds, font selection, server configuration (API Mode), inpainting method preference (Fast/Quality), always-inpaint toggle, language-gate toggle, auto-translate and skip-refining toggles, and the two vision flags: **Enable Vision Mode** (Local: `sync:llm-vision`, whether a vision-capable Local model may read bubble crops) and **Enable Vision Mode** (API: `local:server-vision`, off by default). No telemetry or data-sharing toggle exists — there is nothing to opt out of.
 - **Your Gemini API key (Gemini Mode only):** Stored in local extension storage. Never transmitted to LMT's servers.
 - **Your LLM server API key (API Mode only):** Stored in local extension storage. Never transmitted to LMT's servers.
 
@@ -159,7 +161,7 @@ If you enable Gemini Mode and provide a Gemini API key, annotated manga images a
 
 ### Self-Hosted or Third-Party LLM Servers (API Mode only)
 
-If you enable API Mode and configure a server endpoint, extracted text and series context data are transmitted directly from your browser to your configured server. For self-hosted servers (localhost), you control all data handling. For third-party servers, the provider's Privacy Policy and Terms of Service govern this transmission.
+If you enable API Mode and configure a server endpoint, extracted text and series context data are transmitted directly from your browser to your configured server. If you have opted in to vision crops, those bubble-crop JPEGs are transmitted as well. For self-hosted servers (localhost), you control all data handling. For third-party servers, the provider's Privacy Policy and Terms of Service govern this transmission. Vision crops are the only image data API Mode ever sends; the raw page image and inpainted image stay on-device.
 
 ---
 

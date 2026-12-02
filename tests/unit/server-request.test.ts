@@ -10,6 +10,7 @@ import {
   makeSiteRuleWithServer,
   testServerConnection,
   translateWithServer,
+  translateWithServerVision,
 } from "../../src/lib/server/main";
 import { TranslationValidationError } from "../../src/lib/server/validator";
 import { resolveOutputCap } from "../../src/lib/server/prompt-budget";
@@ -1162,5 +1163,154 @@ describe("server probe (LMT-024)", () => {
     expect(result.success).toBe(true);
     expect(result.loadedContextLength).toBeUndefined();
     expect(result.error).toContain("no model is loaded");
+  });
+});
+
+describe("API vision input (per-box crops)", () => {
+  const crop = (i: number) => `data:image/jpeg;base64,AAAA${i}`;
+
+  function imageCount(body: any): number {
+    const content = body.messages[1].content;
+    return Array.isArray(content)
+      ? content.filter((part: any) => part.type === "image_url").length
+      : 0;
+  }
+
+  it("batches six crops per request and keeps page order", async () => {
+    const bodies: any[] = [];
+    globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      bodies.push(body);
+      const count = imageCount(body);
+      return openAIResponse({
+        translations: new Array(count).fill("T"),
+        sourceTexts: new Array(count).fill("S"),
+        ...(bodies.length === 1
+          ? { context: { summary: "A series", dictionary: "A -> B" } }
+          : {}),
+      });
+    }) as unknown as typeof fetch;
+
+    const crops = Array.from({ length: 8 }, (_, i) => crop(i));
+    const result = await translateWithServerVision(
+      crops,
+      "English",
+      "Japanese",
+      undefined,
+      openaiConfig,
+    );
+
+    expect(bodies).toHaveLength(2);
+    expect(bodies.map(imageCount)).toEqual([6, 2]);
+    // The user part is [text, ...images], in crop order.
+    expect(bodies[0].messages[1].content[1]).toEqual({
+      type: "image_url",
+      image_url: { url: crop(0) },
+    });
+    expect(result.translations).toHaveLength(8);
+    expect(result.sourceTexts).toHaveLength(8);
+    expect(result.context).toEqual({ summary: "A series", dictionary: "A -> B" });
+    expect(result.diagnostics?.llmCalls).toBe(2);
+    // Image tokens are budgeted, not invisible.
+    expect(result.diagnostics?.promptTokens).toBeGreaterThan(8 * 1024);
+  });
+
+  it("converts data URLs to raw base64 for native Ollama", async () => {
+    const bodies: any[] = [];
+    globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      bodies.push(body);
+      return ollamaResponse({ translations: ["A"], sourceTexts: ["あ"] });
+    }) as unknown as typeof fetch;
+
+    await translateWithServerVision(
+      ["data:image/jpeg;base64,QUJD"],
+      "English",
+      "Japanese",
+      undefined,
+      ollamaConfig,
+    );
+
+    expect(bodies[0].messages[1].images).toEqual(["QUJD"]);
+    expect(bodies[0].messages[1].content).not.toContain("data:image");
+  });
+
+  it("retries one correction with the same images, then succeeds", async () => {
+    const bodies: any[] = [];
+    globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      bodies.push(body);
+      if (bodies.length === 1) {
+        return openAIResponse({ translations: ["A", "B"], sourceTexts: ["a", "b"] });
+      }
+      return openAIResponse({ translations: ["A"], sourceTexts: ["a"] });
+    }) as unknown as typeof fetch;
+
+    const result = await translateWithServerVision(
+      [crop(0)],
+      "English",
+      "Japanese",
+      undefined,
+      openaiConfig,
+    );
+
+    expect(result.translations).toEqual(["A"]);
+    expect(bodies).toHaveLength(2);
+    expect(bodies[1].messages[1].content[0].text).toContain("CORRECTION:");
+    expect(imageCount(bodies[1])).toBe(1);
+  });
+
+  it("fails the whole page when a later batch cannot be corrected", async () => {
+    let calls = 0;
+    globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      const count = imageCount(body);
+      calls++;
+      // First batch answers; both attempts for the one-box second batch are
+      // wrong. A partial merge would shift every bubble after box 6.
+      if (calls === 1) {
+        return openAIResponse({
+          translations: new Array(count).fill("T"),
+          sourceTexts: new Array(count).fill("S"),
+        });
+      }
+      return openAIResponse({
+        translations: ["wrong", "shape"],
+        sourceTexts: ["x", "y"],
+      });
+    }) as unknown as typeof fetch;
+
+    await expect(
+      translateWithServerVision(
+        Array.from({ length: 7 }, (_, i) => crop(i)),
+        "English",
+        "Japanese",
+        undefined,
+        openaiConfig,
+      ),
+    ).rejects.toBeInstanceOf(TranslationValidationError);
+
+    expect(calls).toBe(3);
+  });
+
+  it("adds a vision-capable hint to a final 400 without falling back to OCR", async () => {
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls++;
+      return new Response("model does not support image input", { status: 400 });
+    }) as unknown as typeof fetch;
+
+    const error = await translateWithServerVision(
+      [crop(0)],
+      "English",
+      "Japanese",
+      undefined,
+      openaiConfig,
+    ).catch((e) => e);
+
+    expect(error).toBeInstanceOf(Error);
+    expect(error.message).toContain("vision-capable");
+    // json_schema then json_object, then stop: no silent text-only request.
+    expect(calls).toBe(2);
   });
 });

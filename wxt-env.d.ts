@@ -63,6 +63,8 @@ interface PageCacheFingerprint {
   llmModel: string;
   temperature: number;
   promptVersion: number;
+  /** Whether the page was translated from image crops instead of OCR text. */
+  vision: boolean;
 }
 
 interface PageCache {
@@ -138,6 +140,10 @@ interface DebugEntry {
    * text, so they are not `untranslated` — they are missing input.
    */
   ocrFailures?: number[];
+  /** True when this page used model vision input (no OCR, no gate). */
+  vision?: boolean;
+  /** Number of image batches sent, when known. */
+  visionBatches?: number;
   /** Model answer before parsing (first 4 KB) — see `TranslationDiagnostics`. */
   rawResponse?: string;
   /** LLM requests spent on this page. */

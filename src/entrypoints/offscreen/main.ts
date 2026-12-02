@@ -5,12 +5,18 @@ import { releaseOcrEngines, textRecognise } from "@/lib/ocr/main";
 import {
   makeSiteRuleWithServer,
   translateWithServer,
+  translateWithServerVision,
 } from "@/lib/server/main";
 import { diagnosticsFromError } from "@/lib/server/validator";
 import { isTransientError } from "@/lib/request-retry";
 import { deleteModelAllInfoInCache, hasModelInCache } from "@mlc-ai/web-llm";
-import { makeSiteRuleLocal, translateLocal } from "@/lib/webllm";
+import {
+  makeSiteRuleLocal,
+  translateLocal,
+  translateLocalVision,
+} from "@/lib/webllm";
 import { releaseLocalLlmIdle, applyMode } from "@/lib/webllm";
+import { cropBoxesToDataUrls } from "@/lib/vision/crops";
 import { ensureGpuState, gpuEnabledFor, refreshGpuState } from "@/lib/gpu-runtime";
 import { inpaintImageAuto, inpaintImageQuality } from "@/lib/inpaint/ladder";
 import { getCachedSegmentation } from "@/lib/detections/segmentation";
@@ -18,7 +24,7 @@ import { checkWebGPUHighPerf, ensureWasmPaths } from "@/lib/hardware";
 import { releaseGate } from "@/lib/gate/osd";
 import { releaseLama } from "@/lib/inpaint/lama";
 import { downloadArtifactHF, isArtifactCached, yieldToMain } from "@/lib/utils";
-import { DefaultConfig, SUPPORTED_LANG_GROUPS, normalizeDetectionModel, resolveLangGroup } from "@/lib/configs";
+import { DefaultConfig, SUPPORTED_LANG_GROUPS, modelSupportsVision, normalizeDetectionModel, resolveLangGroup } from "@/lib/configs";
 import { env } from "@/lib/env";
 
 async function detectBackend(): Promise<"webgpu" | "wasm"> {
@@ -193,11 +199,13 @@ browser.runtime.onMessage.addListener((msg, _, sendResponse) => {
       ocrEngine,
       llmModel,
       llmTemperature,
+      llmVision,
       serverHost,
       serverSchema,
       serverModel,
       useServerApiKey,
       serverApiKey,
+      serverVision,
       scriptGate,
       gateForce,
     } = msg.config;
@@ -206,6 +214,17 @@ browser.runtime.onMessage.addListener((msg, _, sendResponse) => {
       enabled: scriptGate ?? true,
       force: gateForce ?? false,
     };
+
+    /**
+     * Resolve vision at the point of use: a stale Local flag must not survive a
+     * model switch, and Gemini is image-based on its own branch.
+     */
+    const visionEnabled =
+      currentMode === "webgpu"
+        ? Boolean(llmVision) && modelSupportsVision(llmModel)
+        : currentMode === "api"
+          ? Boolean(serverVision)
+          : false;
 
     /**
      * The persisted GPU toggles are read once per job: a page translated right
@@ -319,6 +338,92 @@ browser.runtime.onMessage.addListener((msg, _, sendResponse) => {
           };
         });
       }
+      return true;
+    }
+
+    if (visionEnabled && bboxes.length > 0) {
+      if (currentMode === "webgpu") {
+        runTranslation(stageName(msg.type), async (signal) => {
+          await yieldToMain();
+          const blocked = await localLlmBlocked();
+          if (blocked) return blocked;
+          const backend = await detectBackend();
+          if (backend === "wasm") {
+            return {
+              error:
+                "Local AI requires WebGPU — not available in this context. Check chrome://gpu or switch to Gemini / API mode.",
+            };
+          }
+          const tTrans = performance.now();
+          const crops = await cropBoxesToDataUrls(src, bboxes, {
+            maxEdge: 512,
+            paddingPct: 0.06,
+            quality: 0.85,
+          });
+          const res = await translateLocalVision(
+            crops,
+            targetLang,
+            sourceLang,
+            seriesContext,
+            llmModel,
+            llmTemperature,
+            undefined, // no OCR gate label; the model reads the source itself
+            signal,
+          );
+          return {
+            ...res,
+            sourceTexts:
+              res.sourceTexts ?? new Array(bboxes.length).fill(""),
+            gateSkip: new Array(bboxes.length).fill(null),
+            gate: { mode: "off", checked: 0, skipped: 0, unavailable: false },
+            timing: { translate: performance.now() - tTrans },
+            backend,
+          };
+        });
+      } else {
+        runTranslation(stageName(msg.type), async (signal) => {
+          await yieldToMain();
+          const tTrans = performance.now();
+          const crops = await cropBoxesToDataUrls(src, bboxes, {
+            maxEdge: 768,
+            paddingPct: 0.06,
+            quality: 0.85,
+          });
+          const res = await translateWithServerVision(
+            crops,
+            targetLang,
+            sourceLang,
+            seriesContext,
+            serverConfig(msg.config),
+            undefined,
+            signal,
+          );
+          return {
+            ...res,
+            sourceTexts:
+              res.sourceTexts ?? new Array(bboxes.length).fill(""),
+            gateSkip: new Array(bboxes.length).fill(null),
+            gate: { mode: "off", checked: 0, skipped: 0, unavailable: false },
+            timing: { translate: performance.now() - tTrans },
+          };
+        });
+      }
+      return true;
+    }
+
+    // Safety net for a stale setting: the UI clears `llmVision` on a model
+    // switch, but a stored true must fail visibly instead of silently running
+    // the OCR path the user asked to skip.
+    if (
+      currentMode === "webgpu" &&
+      llmVision &&
+      bboxes.length > 0 &&
+      !modelSupportsVision(llmModel)
+    ) {
+      runTranslation(stageName(msg.type), async () => ({
+        error:
+          "Selected Local model cannot read images. Choose Other capable Model or turn off “Enable Vision Mode”.",
+      }));
       return true;
     }
 

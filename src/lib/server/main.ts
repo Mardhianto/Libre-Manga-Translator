@@ -1,5 +1,11 @@
 import { DefaultConfig } from "../configs";
-import { buildSiteRulePrompts, buildTranslationPrompts } from "../prompts";
+import {
+  buildSiteRulePrompts,
+  buildTranslationPrompts,
+  buildVisionTranslationPrompts,
+} from "../prompts";
+import { batchCrops, VISION_BATCH_API } from "../vision/crops";
+import { mergeVisionResults, type VisionBatchResult } from "../vision/merge";
 import {
   buildOllamaChatRequest,
   buildOpenAITextRequest,
@@ -12,6 +18,7 @@ import {
   estimateTokens,
   resolveNumCtx,
   resolveOutputCap,
+  VISION_TOKENS_PER_IMAGE,
   type BudgetVerdict,
 } from "./prompt-budget";
 import {
@@ -59,6 +66,8 @@ interface CallServerOptions {
   maxTokens?: number;
   /** Context window to request; only the native Ollama schema can set one. */
   numCtx?: number;
+  /** Data URLs for this request, in image order. */
+  images?: string[];
 }
 
 interface ServerResponse {
@@ -108,6 +117,7 @@ async function requestOnce(
   scope: RequestScope,
   retryCount = 0,
   signal?: AbortSignal,
+  images?: string[],
 ): Promise<{ data: any; info: LlmRunInfo }> {
   // An aborted job must not open a socket at all: `throwIfAborted` rethrows the
   // caller's reason (a DOMException carrying the stage name), which is the text
@@ -133,6 +143,7 @@ async function requestOnce(
           },
           schema,
           mode,
+          images,
         )
       : buildOpenAITextRequest(
           config.serverModel,
@@ -144,6 +155,7 @@ async function requestOnce(
           schemaName,
           budget,
           scope.disableThinking && !scope.dropReasoningEffort,
+          images,
         );
 
   const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -215,7 +227,9 @@ async function requestOnce(
       finishReason:
         typeof finishReason === "string" ? finishReason : undefined,
       promptChars: promptChars(systemPrompt, userPrompt),
-      promptTokens: estimateTokens(systemPrompt, userPrompt),
+      promptTokens:
+        estimateTokens(systemPrompt, userPrompt) +
+        (images?.length ?? 0) * VISION_TOKENS_PER_IMAGE,
       // Ground truth from the server: the number the estimate is measured
       // against. Native Ollama reports it; LM Studio exposes usage counts.
       promptEvalCount:
@@ -263,6 +277,7 @@ async function requestOnce(
           { ...scope, dropThink: true },
           retryCount,
           signal,
+          images,
         );
       }
       if (
@@ -284,6 +299,7 @@ async function requestOnce(
           { ...scope, dropReasoningEffort: true },
           retryCount,
           signal,
+          images,
         );
       }
     }
@@ -316,8 +332,29 @@ async function requestOnce(
       scope,
       retryCount + 1,
       signal,
+      images,
     );
   }
+}
+
+/**
+ * A 400 on a request that carried images is most often "this model is text
+ * only". Surface that as a hint instead of a bare server body; never fall back
+ * to OCR automatically.
+ */
+function withVisionHint(error: unknown, hasImages: boolean): unknown {
+  if (!hasImages || !error || typeof error !== "object") return error;
+  const status = (error as { status?: number }).status;
+  if (status !== 400 && status !== 422) return error;
+  const message = (error as Error).message;
+  if (
+    typeof message !== "string" ||
+    message.includes("vision-capable")
+  ) {
+    return error;
+  }
+  (error as Error).message = `${message} — is the selected model vision-capable?`;
+  return error;
 }
 
 /**
@@ -349,7 +386,9 @@ async function callServer(
   // Size the request before it is sent (LMT-024). The correction prompt is
   // longer than the page prompt, so it is measured separately rather than
   // inheriting the first call's numbers.
-  const promptTokens = estimateTokens(systemPrompt, prompt);
+  const promptTokens =
+    estimateTokens(systemPrompt, prompt) +
+    (options.images?.length ?? 0) * VISION_TOKENS_PER_IMAGE;
   const outputCap =
     options.maxTokens ?? DefaultConfig.serverMaxOutputTokens;
   const numCtx = resolveNumCtx({
@@ -394,6 +433,7 @@ async function callServer(
         scope,
         0,
         options.signal,
+        options.images,
       );
       // Count only answered round-trips: a 400 format rejection spent no
       // inference, so counting it as a call would overstate page cost.
@@ -417,9 +457,10 @@ async function callServer(
 
       // Surface the diagnostics a caller already accumulated (LMT-032): a
       // failure must still explain what the model was sent and returned.
-      throw options.calls?.length
+      const error = options.calls?.length
         ? attachDiagnostics(err, mergeRunInfo(options.calls))
         : err;
+      throw withVisionHint(error, Boolean(options.images?.length));
     }
   }
 
@@ -512,6 +553,100 @@ export async function translateWithServer(
       run: mergeRunInfo(calls),
     });
   }
+}
+
+function range(start: number, end: number): number[] {
+  const values: number[] = [];
+  for (let i = start; i < end; i++) values.push(i);
+  return values;
+}
+
+/**
+ * Translate a page from per-box crops instead of OCR text. The model reads the
+ * images and returns its own transcript, so no gate or OCR result is involved.
+ *
+ * Any batch that still fails after its one correction retry fails the whole
+ * page: merging a partial answer would shift every following bubble.
+ */
+export async function translateWithServerVision(
+  crops: string[],
+  targetLang: string,
+  sourceLang: string,
+  seriesContext: SeriesContext | undefined,
+  config: ServerConfig,
+  detectedLabel?: string | null,
+  signal?: AbortSignal,
+): Promise<TranslateResult & { sourceTexts: string[] }> {
+  if (!crops.length) return { translations: [], sourceTexts: [] };
+  signal?.throwIfAborted();
+
+  const batches = batchCrops(crops, VISION_BATCH_API);
+  const batchResults: VisionBatchResult[] = [];
+
+  for (let i = 0; i < batches.length; i++) {
+    signal?.throwIfAborted();
+    const batch = batches[i];
+    const { systemPrompt, userPrompt, schema } =
+      buildVisionTranslationPrompts({
+        batchSize: batch.count,
+        boxIndexes: range(batch.start, batch.start + batch.count),
+        targetLang,
+        sourceLang,
+        seriesContext,
+        detectedLabel,
+        // Only batch 0 refreshes the series memory; later batches must not
+        // spend output tokens on a second summary.
+        includeContext: i === 0,
+      });
+
+    const calls: LlmRunInfo[] = [];
+    const maxTokens = resolveOutputCap(batch.count);
+
+    let response = await callServer(systemPrompt, userPrompt, config, {
+      schema,
+      schemaName: "manga_translation",
+      calls,
+      signal,
+      maxTokens,
+      images: batch.images,
+    });
+
+    try {
+      const validated = validateTranslationResult(response.data, batch.count, {
+        // Deliberately omit `sourceTexts`: use the model's own transcript.
+        sourceLang,
+        targetLang,
+        run: mergeRunInfo(calls),
+      });
+      batchResults.push({ ...validated, start: batch.start, count: batch.count });
+    } catch (error) {
+      if (!isTranslationValidationError(error)) throw error;
+
+      console.warn(
+        `[server] vision batch ${i + 1}/${batches.length} failed (${error.code}): ${error.message} — requesting correction`,
+      );
+
+      // One correction retry with the same images; crops are never regenerated.
+      response = await callServer(systemPrompt, userPrompt, config, {
+        schema,
+        schemaName: "manga_translation",
+        startMode: response.format,
+        correction: error.message,
+        calls,
+        signal,
+        maxTokens,
+        images: batch.images,
+      });
+      const validated = validateTranslationResult(response.data, batch.count, {
+        sourceLang,
+        targetLang,
+        run: mergeRunInfo(calls),
+      });
+      batchResults.push({ ...validated, start: batch.start, count: batch.count });
+    }
+  }
+
+  return mergeVisionResults(batchResults, crops.length);
 }
 
 /**

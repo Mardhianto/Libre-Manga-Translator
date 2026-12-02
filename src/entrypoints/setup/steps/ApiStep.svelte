@@ -8,6 +8,7 @@
     serverModel = $bindable(""),
     serverNumCtx = $bindable(4096),
     serverDisableThinking = $bindable(false),
+    serverVision = $bindable(false),
     useServerApiKey = $bindable(false),
     serverApiKey = $bindable(""),
     onBack,
@@ -18,6 +19,7 @@
     serverModel?: string;
     serverNumCtx?: number;
     serverDisableThinking?: boolean;
+    serverVision?: boolean;
     useServerApiKey?: boolean;
     serverApiKey?: string;
     onBack: () => void;
@@ -424,6 +426,33 @@
         {/if}
       </p>
     </div>
+
+    <label class="flex items-start gap-2.5 cursor-pointer group select-none">
+      <div class="relative flex items-center shrink-0 mt-0.5">
+        <input
+          type="checkbox"
+          bind:checked={serverVision}
+          class="peer sr-only"
+        />
+        <div
+          class="h-4 w-4 rounded-[4px] border border-[var(--border-line)] bg-[var(--bg-void)] peer-checked:bg-[var(--accent-cyan)] peer-checked:border-[var(--accent-cyan)] transition-all flex items-center justify-center"
+        >
+          <Check
+            size={11}
+            class="text-[#05040b] scale-0 peer-checked:scale-100 transition-transform stroke-[3]"
+          />
+        </div>
+      </div>
+      <span
+        class="text-xs font-medium text-[var(--text-primary)] group-hover:text-[var(--accent-cyan)] transition-colors"
+      >
+        Enable Vision Mode
+        <span class="block text-[10px] text-[var(--text-dim)] font-normal leading-snug mt-0.5">
+          Sends bubble crops to your server instead of OCR text. Only enable if the
+          selected server model accepts image input.
+        </span>
+      </span>
+    </label>
 
     <label class="flex items-center gap-2.5 cursor-pointer group select-none">
       <div class="relative flex items-center shrink-0">

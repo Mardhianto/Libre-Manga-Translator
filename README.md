@@ -26,19 +26,19 @@ Translate manga in your browser with freedom to choose how. Run everything on yo
 
 ## Before You Install
 
-- **The first download is large, and bigger than one number.** Local mode pulls roughly **0.8–4 GB** of LLM weights, on top of the models every mode runs on-device: a detector (~11 MB RT-DETR-v2, or ~95 MB Comic Text Detector) and, in Local and API modes, an OCR engine (~21–460 MB depending which). Opt-in neural LaMa inpainting adds ~207 MB. All downloads are opt-in, pausable, and resumable. Gemini mode is the lightest — detector only, since it runs no OCR and no local LLM.
-- **Where your data goes depends on mode** Local and API modes keep page images on your device; API mode sends extracted text only. **Gemini mode sends the whole page image — the full artwork, not a crop — to Google** using your own key. If that trade-off doesn't suit you, don't pick Gemini.
+- **The first download is large, and bigger than one number.** Local mode pulls roughly **0.8–4.8 GB** of LLM weights, on top of the models every mode runs on-device: a detector (~11 MB RT-DETR-v2, or ~95 MB Comic Text Detector) and, when OCR is used, an OCR engine (~21–460 MB depending which). Opt-in neural LaMa inpainting adds ~207 MB. All downloads are opt-in, pausable, and resumable. Gemini mode is the lightest — detector only, since it runs no OCR and no local LLM.
+- **Where your data goes depends on mode.** Local mode keeps page images and crops on your device. API mode sends extracted text by default; if you explicitly enable **Enable Vision Mode**, it sends the crop images instead. **Gemini mode sends the whole page image — the full artwork, not a crop — to Google** using your own key. If that trade-off doesn't suit you, don't pick Gemini.
 - **No account, no telemetry, no middleman server.** Your API keys travel browser-to-provider, directly. Details in [privacy.md](privacy.md).
 
 ---
 
 ## Three Translation Modes, One Pipeline
 
-**Local Mode** (default, fully local) runs everything on-device. A WebLLM model (Llama-3.2-1B, Qwen3.5-0.8B, Gemma2-2B-JPN, Qwen3.5-2B, Hermes-3-3B, Qwen3.5-4B, Phi-4-mini, or Qwen3.5-9B) translates **on the GPU via WebLLM**; bubble detection and OCR run locally too, on CPU (WASM) for the models WebGPU cannot execute — see [What runs on GPU](/docs/technical.md#what-runs-on-gpu). No API key, no account, no uploads. Works completely offline after the initial model download.
+**Local Mode** (default, fully local) runs everything on-device. A WebLLM model (Llama-3.2-1B, Qwen3.5-0.8B, Gemma2-2B-JPN, Qwen3.5-2B, Hermes-3-3B, Qwen3.5-4B, Phi-4-mini, Phi-3.5-vision, or Qwen3.5-9B) translates **on the GPU via WebLLM**; bubble detection and OCR run locally too, on CPU (WASM) for the models WebGPU cannot execute — see [What runs on GPU](/docs/technical.md#what-runs-on-gpu). No API key, no account, no uploads. Works completely offline after the initial model download. With a vision-capable model (**Phi-3.5-vision** or the **Qwen3.5** family) selected, the optional **Enable Vision Mode** checkbox lets the model read bubble crops directly and skip OCR and the script gate.
 
 **Gemini Mode** (cloud, opt-in) sends the page image to Google's Gemini API, which handles both text recognition and translation in one call. It runs **no OCR and no script gate** — see the matrix below. Your API key goes straight from your browser to Google - no proxy, no middleman.
 
-**API Mode** (self-hosted) connects to your own LLM server (Ollama, LM Studio, or any OpenAI-compatible endpoint) running locally or remotely. Uses local OCR Engine for text extraction, then sends only the extracted text to your server for translation - no image leaves your machine in this mode. Full control over the model and infrastructure.
+**API Mode** (self-hosted) connects to your own LLM server (Ollama, LM Studio, or any OpenAI-compatible endpoint) running locally or remotely. By default it uses the local OCR engine for text extraction and sends only the extracted text to your server. If you explicitly enable **Enable Vision Mode**, it sends one cropped image per detected box instead and the model does the reading. Full control over the model and infrastructure.
 
 *Libre - you choose where your data goes. Toggle back to the original image any time.*
 
@@ -50,15 +50,17 @@ Detection, inpainting and typesetting are shared. Gate, OCR and translation are 
 |---|---|---|---|
 | Bubble detection (RT-DETR / CTD) | on-device | on-device | on-device |
 | Interactive box review & refinement | optional | optional | **skipped** when boxes were found (opens only if nothing was detected); *Refine Boxes* reopens it after the first result |
-| Script gate (holds SFX, art, foreign text) | runs | runs | **does not run** |
-| OCR text extraction (Paddle / PP-OCRv6 / Manga-OCR / Pororo) | runs | runs | **does not run** |
-| Translation engine | WebLLM in-browser | your server, **text only** | Gemini, **whole page image** |
-| Where the source text comes from | OCR output | OCR output | Gemini's own answer |
-| SFX / non-speech protection | script gate + box review | script gate + box review | **none on the first request** — every detected box is numbered and sent; delete SFX boxes via *Refine Boxes* and re-translate |
+| Script gate (holds SFX, art, foreign text) | runs, unless **Enable Vision Mode** | runs, unless **Enable Vision Mode** | **does not run** |
+| OCR text extraction (Paddle / PP-OCRv6 / Manga-OCR / Pororo) | runs, unless **Enable Vision Mode** | runs, unless **Enable Vision Mode** | **does not run** |
+| Translation engine | WebLLM in-browser (text or bubble crops) | your server (text by default; bubble crops when opted in) | Gemini, **whole page image** |
+| Where the source text comes from | OCR output, or the model's own transcript in vision mode | OCR output, or the model's own transcript in vision mode | Gemini's own answer |
+| SFX / non-speech protection | script gate + box review; vision mode relies on empty answers | script gate + box review; vision mode relies on empty answers | **none on the first request** — every detected box is numbered and sent; delete SFX boxes via *Refine Boxes* and re-translate |
 | Inpainting (Fast ladder / LaMa) | on-device | on-device | on-device |
 | Typesetting & render | on-device | on-device | on-device |
 
-In Gemini mode the Debug Panel reports the gate as `off` because nothing gated. OCR settings in **Vision › OCR** do not apply to it. Choose Gemini for its translation quality and its tolerance of weak hardware; choose Local or API when the script gate holding sound effects matters to you.
+In Gemini mode the Debug Panel reports the gate as `off` because nothing gated. OCR settings in **Vision › OCR** do not apply to it. The same is true in Local/API vision mode: the gate is reported as `off`, OCR settings are dormant, and the Debug Panel shows the vision batch count.
+
+Local vision sends **per-box crops** (short edge padded, longest edge capped at 512 px for Local / 768 px for API, JPEG q0.85), two crops per Local request and six per API request. The model returns both `translations` and its own `sourceTexts`. Any batch that still fails after one correction retry fails the whole page — LMT never paints or caches a partially merged page. Vision is off by default; there is no automatic fallback to OCR.
 
 *See **[docs/technical.md](docs/technical.md)** for what actualy run in GPU Mode*
 
@@ -125,8 +127,8 @@ Libre Manga Translator coordinates vision, OCR, translation, and inpainting thro
 
 1. **Bubble Detection** — RT-DETR or ComicTextDetector scans the manga page on-device inside an isolated offscreen document, producing accurate bounding boxes sorted in manga reading order (right-to-left, top-to-bottom).
 2. **Review & Refinement (Optional)** — An interactive on-page editor lets you resize, merge, create, or delete bubbles before translation. Enable *Skip bbox refining* or *Auto-translate* to bypass this step completely. Gemini mode always bypasses it when boxes were found; use *Refine Boxes* on the result to remove sound-effect boxes and re-translate.
-3. **Script Verification & OCR** — An on-device script-identification gate inspects detected regions to ensure they contain the target language. Sound effects, art, and foreign text are held back. Multilingual PaddleOCR, PP-OCRv6 Manga, Manga-OCR, or Pororo OCR extracts text with coordinate tracking.
-4. **Translation Routing** — Text routes to your selected backend: 100% on-device Local mode (WebLLM Llama-3.2 / Qwen3.5), your self-hosted LLM server via API Mode (Ollama / LM Studio), or Google's Gemini API. In Gemini mode step 3 does not run at all (no script gate, no OCR: Gemini reads the page itself) — see [What each mode actually runs](#what-each-mode-actually-runs).
+3. **Script Verification & OCR** — An on-device script-identification gate inspects detected regions to ensure they contain the target language. Sound effects, art, and foreign text are held back. Multilingual PaddleOCR, PP-OCRv6 Manga, Manga-OCR, or Pororo OCR extracts text with coordinate tracking. In Local/API vision mode this step is skipped; each box is cropped and sent to the model instead.
+4. **Translation Routing** — Text (or crops) routes to your selected backend: 100% on-device Local mode (WebLLM Llama-3.2 / Qwen3.5 / Phi-3.5-vision), your self-hosted LLM server via API Mode (Ollama / LM Studio), or Google's Gemini API. In Gemini mode step 3 does not run at all (no script gate, no OCR: Gemini reads the page itself) — see [What each mode actually runs](#what-each-mode-actually-runs).
 5. **Adaptive Inpainting** — A multi-stage inpainting ladder fits a text-shaped mask per region and uses the lightest suitable cleaner (planar fill → bilateral denoise → Telea, or neural LaMa redraw for complex art), ensuring clean text removal without ghost rectangles.
 6. **Typesetting & Rendering** — Translated text is automatically wrapped, sized, and rendered on the image canvas using bundled manga fonts or custom user-uploaded typography.
 
@@ -137,9 +139,9 @@ Libre Manga Translator coordinates vision, OCR, translation, and inpainting thro
 ## Features
 
 ### 🎯 Translation Modes & Flexibility
-- **Full Local Pipeline (Local mode):** Comic Bubble Detector (RT-DETR, default) and Comic Text Detector run via ONNX Runtime Web. PaddleOCR extracts text on-device. Llama-3.2-1B, Qwen3.5-0.8B, Gemma2-2B-JPN, Qwen3.5-2B, Hermes-3-3B, Qwen3.5-4B, Phi-4-mini, or Qwen3.5-9B translates via WebLLM with GPU acceleration. After the initial weights download, the entire workflow operates completely offline.
+- **Full Local Pipeline (Local mode):** Comic Bubble Detector (RT-DETR, default) and Comic Text Detector run via ONNX Runtime Web. PaddleOCR extracts text on-device. Llama-3.2-1B, Qwen3.5-0.8B, Gemma2-2B-JPN, Qwen3.5-2B, Hermes-3-3B, Qwen3.5-4B, Phi-4-mini, Phi-3.5-vision, or Qwen3.5-9B translates via WebLLM with GPU acceleration. With Phi-3.5-vision selected, **Enable Vision Mode** sends two bubble crops per request and skips OCR and the gate. After the initial weights download, the entire workflow operates completely offline.
 - **Cloud Direct (Gemini):** Your browser sends the **whole page image** to Google's Gemini API using your own API key — downscaled to ≤1024 px wide, re-encoded as JPEG at quality 0.75, with each detected region drawn on it as a numbered red box so the model can answer one translation per box — plus any series summary and term dictionary you have stored. It is not a crop, and the full artwork of that page leaves the device; nothing is sent until you pick this mode and paste a key. Best for low-resource hardware without a dedicated GPU, or when you want state-of-the-art multimodal translation accuracy.
-- **API Mode (Self-Hosted):** Connect to your own LLM server running locally or across your LAN/WAN. **Sends extracted text only** — the OCR strings from each box, the target language, and your series context. No page image, and no crop, leaves the device in this mode. Supports Ollama (native `/api/chat`, which can set the context window), LM Studio, vLLM, OpenRouter, Venice AI, and any OpenAI-compatible `/v1/chat/completions` endpoint.
+- **API Mode (Self-Hosted):** Connect to your own LLM server running locally or across your LAN/WAN. **By default it sends extracted text only** — the OCR strings from each box, the target language, and your series context. Enable **Enable Vision Mode** only if the selected model accepts images: the payload becomes one JPEG crop per box, six crops per request, and no full page image is sent. Supports Ollama (native `/api/chat`, which can set the context window), LM Studio, vLLM, OpenRouter, Venice AI, and any OpenAI-compatible `/v1/chat/completions` endpoint.
 - **Dynamic Schemas & Thinking Suppression:** Seamlessly switch between standard OpenAI JSON (`response_format.json_object`), LM Studio (`/v1/chat/completions` with `reasoning_effort: "none"`), and Ollama's native `/api/chat` (`options.num_ctx` + `think: false` + `format` schema) without modifying your underlying models.
 
 ### 👁️ Vision, Detection & OCR
@@ -189,6 +191,7 @@ The core translation engine is complete, offering a production-grade, offline-fi
 
 - **Three Translation Modes** — 100% on-device local translation (WebLLM on GPU, ONNX Runtime on WebAssembly where a model needs it), private self-hosted servers (native Ollama with dynamic context window auto-growth and thinking suppression, LM Studio with `/v1` normalization), or direct cloud translation (Gemini API with shared retry architecture).
 - **Vision & Multilingual OCR** — On-device speech bubble detection and multilingual text extraction (PaddleOCR, Japanese Manga-OCR, PP-OCRv6 Manga, and Korean Pororo OCR) with stroke-density vertical text orientation and smart script filtering.
+- **Opt-In Model Vision (Local & API)** — Phi-3.5-vision or the Qwen3.5 family locally, or any user-declared vision-capable API model, reads per-box bubble crops and returns its own transcript. Skips OCR and the script gate, batches 2 crops locally / 6 per API request, and fails the page rather than caching a partial result.
 - **Adaptive Inpainting & Redraw** — Seamless text removal using intelligent paper sampling and neural redraw (LaMa), backed by an "Always Inpaint" override for complex backgrounds.
 - **Multi-Layer Visual Canvas Editor** — In-place reader editor with layer switching (Raw, Cleaned, and Result), interactive inpaint patch/restore drawing tools, and contextual typography styling.
 - **Reader Automation & Ergonomics** — Zero-flicker hover translation trigger, continuous scroll auto-translation with failure pause safeguards, isolated document-level alerts, page cache fingerprinting, series context in-place upsert, and one-click high-resolution image export.
@@ -274,7 +277,7 @@ Copy `.env.example` to `.env` and fill in the values before building.
 
 Open the extension popup and go through the onboarding flow, or go to **Settings** directly.
 
-- **Local Mode:** Select Local in the Home tab and download the model weights once when ready — all downloads are opt-in with pause/resume. Roughly 0.4–4.8 GB depending on which LLM you pick (Llama-3.2-1B, Qwen3.5-0.8B, Gemma2-2B-JPN, Qwen3.5-2B, Hermes-3-3B, Qwen3.5-4B, Phi-4-mini, or Qwen3.5-9B).
+- **Local Mode:** Select Local in the Home tab and download the model weights once when ready — all downloads are opt-in with pause/resume. Roughly 0.4–4.8 GB depending on which LLM you pick (Llama-3.2-1B, Qwen3.5-0.8B, Gemma2-2B-JPN, Qwen3.5-2B, Hermes-3-3B, Qwen3.5-4B, Phi-4-mini, Phi-3.5-vision, or Qwen3.5-9B).
 - **Gemini Mode:** Paste your Gemini API key (free at [aistudio.google.com](https://aistudio.google.com)), then set the mode to Gemini in the Home tab.
 - **API Mode:**
   1. Select API Mode in the Home tab
@@ -427,7 +430,7 @@ Full table with licenses and weight links: [docs/technical.md](docs/technical.md
 
 ## Tech Stack
 
-WXT + Svelte 5 + TypeScript + Tailwind CSS. On-device detection (RT-DETR / ComicTextDetector), OCR (PaddleOCR / PP-OCRv6 Manga / Manga-OCR / Pororo OCR), and Fast inpaint ladder (planar fill / denoise / Telea) or Quality LaMa-first pass via ONNX Runtime Web; WebLLM (Llama-3.2 / Qwen3.5), Gemini, or self-hosted LLM for translation. Bun for builds.
+WXT + Svelte 5 + TypeScript + Tailwind CSS. On-device detection (RT-DETR / ComicTextDetector), OCR (PaddleOCR / PP-OCRv6 Manga / Manga-OCR / Pororo OCR), and Fast inpaint ladder (planar fill / denoise / Telea) or Quality LaMa-first pass via ONNX Runtime Web; WebLLM (Llama-3.2 / Qwen3.5 / Phi-3.5-vision), Gemini, or self-hosted LLM for translation. Bun for builds.
 
 Full layer table: [docs/technical.md](docs/technical.md).
 

@@ -38,6 +38,39 @@ describe("buildFingerprint", () => {
     });
     expect(fp.llmModel).toBe("gemma-2b-it");
   });
+
+  it("treats Gemini as image-based without a setting", () => {
+    expect(
+      buildFingerprint({ "sync:current-mode": "gemini" }).vision,
+    ).toBe(true);
+  });
+
+  it("defaults Local and API to text-only", () => {
+    expect(buildFingerprint({ "sync:current-mode": "webgpu" }).vision).toBe(false);
+    expect(buildFingerprint({ "sync:current-mode": "api" }).vision).toBe(false);
+  });
+
+  it("reads the Local and API vision opt-ins from their own keys", () => {
+    expect(
+      buildFingerprint({
+        "sync:current-mode": "webgpu",
+        "sync:llm-vision": true,
+      }).vision,
+    ).toBe(true);
+    expect(
+      buildFingerprint({
+        "sync:current-mode": "api",
+        "local:server-vision": true,
+      }).vision,
+    ).toBe(true);
+    // A flag for the other mode must not leak across.
+    expect(
+      buildFingerprint({
+        "sync:current-mode": "api",
+        "sync:llm-vision": true,
+      }).vision,
+    ).toBe(false);
+  });
 });
 
 describe("isCacheValid", () => {
@@ -50,6 +83,7 @@ describe("isCacheValid", () => {
     llmModel: "qwen-2.5-7b",
     temperature: 0.7,
     promptVersion: 1,
+    vision: false,
   };
 
   const sampleCache: PageCache = {
@@ -138,6 +172,31 @@ describe("isCacheValid", () => {
       fingerprint: { ...currentFp, promptVersion: 999 },
     };
     expect(isCacheValid(cache, currentFp)).toBe(false);
+  });
+
+  it("invalidates when vision input changes", () => {
+    const cache: PageCache = {
+      ...sampleCache,
+      fingerprint: { ...currentFp, vision: true },
+    };
+    expect(isCacheValid(cache, currentFp)).toBe(false);
+  });
+
+  it("considers a pre-vision fingerprint a miss", () => {
+    const legacy: PageCache = {
+      ...sampleCache,
+      fingerprint: {
+        sourceLang: currentFp.sourceLang,
+        targetLang: currentFp.targetLang,
+        ocrEngine: currentFp.ocrEngine,
+        ocrMinConfidence: currentFp.ocrMinConfidence,
+        detectionModel: currentFp.detectionModel,
+        llmModel: currentFp.llmModel,
+        temperature: currentFp.temperature,
+        promptVersion: currentFp.promptVersion,
+      } as PageCacheFingerprint,
+    };
+    expect(isCacheValid(legacy, currentFp)).toBe(false);
   });
 });
 

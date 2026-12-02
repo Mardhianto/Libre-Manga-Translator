@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { DefaultConfig } from "@/lib/configs";
+  import { DefaultConfig, modelSupportsVision } from "@/lib/configs";
   import { openSetupTab, probeLlmsCached } from "@/lib/utils";
   import { checkWebGPUFeature } from "@/lib/hardware";
   import {
@@ -11,6 +11,7 @@
   import ModelSelect from "@/lib/components/ui/ModelSelect.svelte";
   import type { RowDownloadState } from "@/lib/components/ui/ModelSelect.svelte";
   import {
+    Check,
     Eye,
     EyeOff,
     LoaderCircle,
@@ -21,6 +22,8 @@
     currentMode = "webgpu",
     llmModel = $bindable(DefaultConfig.llmModels[0].id),
     llmTemperature = $bindable(DefaultConfig.llmTemperature),
+    llmVision = $bindable(DefaultConfig.llmVision),
+    serverVision = $bindable(DefaultConfig.serverVision),
     serverHost = $bindable(DefaultConfig.serverHost),
     serverSchema = $bindable(DefaultConfig.serverSchema),
     serverModel = $bindable(DefaultConfig.serverModel),
@@ -35,6 +38,8 @@
     currentMode?: string;
     llmModel: string;
     llmTemperature: number;
+    llmVision: boolean;
+    serverVision: boolean;
     serverHost: string;
     serverSchema: string;
     serverModel: string;
@@ -70,6 +75,11 @@
   let deletingLlmError = $state<string | null>(null);
   let showDeleteConfirm = $state(false);
   let llmProbing = $state(false);
+
+  // A model switch must not keep a setting that cannot work (LMT vision).
+  $effect(() => {
+    if (!modelSupportsVision(llmModel)) llmVision = false;
+  });
 
   // Intersect the stored list with real WebLLM weight presence.
   // The stored list is stale-prone (written once at setup download);
@@ -301,6 +311,35 @@
       {/if}
     </div>
 
+    <label class="flex items-start gap-2.5 cursor-pointer group select-none">
+      <div class="relative flex items-center shrink-0 mt-0.5">
+        <input
+          type="checkbox"
+          bind:checked={llmVision}
+          disabled={!modelSupportsVision(llmModel)}
+          class="peer sr-only"
+        />
+        <div
+          class="h-4 w-4 rounded-[4px] border border-[var(--border-line)] bg-[var(--bg-void)] peer-checked:bg-[var(--accent-amber)] peer-checked:border-[var(--accent-amber)] peer-disabled:opacity-40 transition-all flex items-center justify-center"
+        >
+          <Check
+            size={11}
+            class="text-[#05040b] scale-0 peer-checked:scale-100 transition-transform stroke-[3]"
+          />
+        </div>
+      </div>
+      <span
+        class="text-xs font-medium text-[var(--text-primary)] group-hover:text-[var(--accent-amber)] transition-colors"
+      >
+        Enable Vision Mode
+        <span class="block text-[10px] text-[var(--text-dim)] font-normal leading-snug mt-0.5">
+          {modelSupportsVision(llmModel)
+            ? "Skips OCR and the script gate. Crops are read by the in-browser model."
+            : "The selected model is text-only. Choose Other capable Model to enable this."}
+        </span>
+      </span>
+    </label>
+
     <div class="pt-2.5 border-t border-[var(--border-faint)]">
       <div class="flex justify-between items-center mb-1.5">
         <label for="llm-temperature-wgpu" class="text-[10px] font-bold uppercase tracking-widest text-[var(--text-dim)]">
@@ -422,6 +461,33 @@
         </span>
       </div>
     </div>
+
+    <label class="flex items-start gap-2.5 cursor-pointer group select-none">
+      <div class="relative flex items-center shrink-0 mt-0.5">
+        <input
+          type="checkbox"
+          bind:checked={serverVision}
+          class="peer sr-only"
+        />
+        <div
+          class="h-4 w-4 rounded-[4px] border border-[var(--border-line)] bg-[var(--bg-void)] peer-checked:bg-[var(--accent-cyan)] peer-checked:border-[var(--accent-cyan)] transition-all flex items-center justify-center"
+        >
+          <Check
+            size={11}
+            class="text-[#05040b] scale-0 peer-checked:scale-100 transition-transform stroke-[3]"
+          />
+        </div>
+      </div>
+      <span
+        class="text-xs font-medium text-[var(--text-primary)] group-hover:text-[var(--accent-cyan)] transition-colors"
+      >
+        Enable Vision Mode
+        <span class="block text-[10px] text-[var(--text-dim)] font-normal leading-snug mt-0.5">
+          Sends bubble crops to your server instead of OCR text. Only enable if the
+          selected server model accepts image input.
+        </span>
+      </span>
+    </label>
 
     <div class="flex items-center gap-3">
       <label class="switch-cyber shrink-0">
@@ -567,6 +633,9 @@
           <option value={model.id}>{model.label}</option>
         {/each}
       </select>
+      <p class="text-[10px] text-[var(--text-dim)] leading-relaxed">
+        Gemini always reads the page image; there is no text-only path.
+      </p>
     </div>
 
     <div class="pt-2.5 border-t border-[var(--border-faint)]">

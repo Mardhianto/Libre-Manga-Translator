@@ -74,6 +74,14 @@ export const MAX_NUM_CTX = 32768;
 /** Smallest window worth asking for. */
 export const MIN_NUM_CTX = 1024;
 
+/**
+ * Conservative per-image token estimate for API vision requests. VLMs differ
+ * wildly (Phi-3.5-vision uses 144; Qwen/LLaVA-style dynamic encoders can use
+ * 1k+). Under-estimating is the unsafe direction because Ollama truncates the
+ * prompt silently, so use a high constant.
+ */
+export const VISION_TOKENS_PER_IMAGE = 1024;
+
 export interface TokenEstimate {
   tokens: number;
   /** Characters counted, for the Debug line. */

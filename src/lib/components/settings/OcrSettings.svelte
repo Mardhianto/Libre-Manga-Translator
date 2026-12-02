@@ -20,11 +20,14 @@
     scriptGate = $bindable(DefaultConfig.scriptGate),
     ocrEngine = $bindable(DefaultConfig.ocrEngine),
     sourceLang = DefaultConfig.sourceLang,
+    vision = false,
   }: {
     ocrMinConfidence: number;
     scriptGate: boolean;
     ocrEngine?: string;
     sourceLang?: string;
+    /** True when the active backend reads image crops instead of OCR text. */
+    vision?: boolean;
   } = $props();
 
   const ENGINES = [
@@ -164,6 +167,16 @@
     Text recognition (OCR)
   </span>
   <div class="panel-card !p-2.5 space-y-3">
+    {#if vision}
+      <div class="flex gap-1.5 p-2 bg-[var(--bg-void)] border border-[var(--accent-amber)]/30 rounded-lg text-[var(--text-muted)] text-[11px] leading-snug">
+        <Info size={12} class="shrink-0 mt-0.5 text-[var(--accent-amber)]" />
+        <p>
+          OCR is skipped while "Enable Vision Mode" is on. Turn it off to use
+          this engine and the language gate again.
+        </p>
+      </div>
+    {/if}
+
     <div class="flex flex-col space-y-1.5">
       <ModelSelect
         id="ocr-engine"
@@ -233,7 +246,8 @@
       <div class="flex gap-1.5 p-2 bg-[var(--bg-void)] border border-[var(--border-line)] rounded-lg text-[var(--text-muted)] text-[11px] leading-snug">
         <Info size={12} class="shrink-0 mt-0.5 text-[var(--accent-amber)]" />
         <p>
-          <strong class="font-medium text-[var(--text-primary)]">Local &amp; API Mode only:</strong> Gemini mode runs no OCR at all — it sends the whole page image with numbered boxes drawn on it directly to Gemini.
+          <strong class="font-medium text-[var(--text-primary)]">Local &amp; API Mode:</strong> OCR runs unless "Enable Vision Mode" is enabled.
+          <strong class="font-medium text-[var(--text-primary)]">Gemini:</strong> always reads the page image; no OCR, no gate.
         </p>
       </div>
     </div>

@@ -311,6 +311,33 @@ describe("validateTranslationResult", () => {
     expect(result.diagnostics.untranslated).toEqual([]);
   });
 
+  it("uses the model's own sourceTexts when OCR text is unavailable", () => {
+    // Vision mode has no OCR input: the model's transcript is the only echo
+    // check source, so an untranslated crop must still be caught (VISION-INPUT).
+    const result = validateTranslationResult(
+      { translations: ["こんにちは"], sourceTexts: ["こんにちは"] },
+      1,
+      { sourceLang: "Japanese", targetLang: "English" },
+    );
+    expect(result.diagnostics.untranslated).toEqual([0]);
+    expect(result.diagnostics.clean).toBe(false);
+  });
+
+  it("prefers OCR sourceTexts over the model transcript when both exist", () => {
+    // A model can transcribe its way around the echo check; the OCR text is
+    // the trustworthy source for a text-only page.
+    const result = validateTranslationResult(
+      { translations: ["こんにちは"], sourceTexts: ["model wrote something else"] },
+      1,
+      {
+        sourceTexts: ["こんにちは"],
+        sourceLang: "Japanese",
+        targetLang: "English",
+      },
+    );
+    expect(result.diagnostics.untranslated).toEqual([0]);
+  });
+
   it("sanitizes context fields", () => {
     const result = validateTranslationResult(
       {

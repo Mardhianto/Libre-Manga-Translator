@@ -21,6 +21,12 @@ export function buildFingerprint(
       : currentMode === "gemini"
         ? (cfg["sync:gemini-model"] ?? DefaultConfig.geminiModels[4].id)
         : (cfg["sync:llm-model"] ?? DefaultConfig.llmModels[0].id);
+  const vision =
+    currentMode === "gemini"
+      ? true
+      : currentMode === "api"
+        ? (cfg["local:server-vision"] ?? DefaultConfig.serverVision)
+        : (cfg["sync:llm-vision"] ?? DefaultConfig.llmVision);
 
   return {
     sourceLang: cfg["sync:source-lang"] ?? DefaultConfig.sourceLang,
@@ -39,6 +45,7 @@ export function buildFingerprint(
         ? cfg["sync:llm-temperature"]
         : DefaultConfig.llmTemperature,
     promptVersion: PROMPT_VERSION,
+    vision: Boolean(vision),
   };
 }
 
@@ -62,6 +69,8 @@ export async function readCurrentFingerprint(
     "sync:llm-temperature",
     "local:server-model",
     "sync:gemini-model",
+    "sync:llm-vision",
+    "local:server-vision",
   ]);
   const cfg = Object.fromEntries(items.map((i: any) => [i.key, i.value]));
   return buildFingerprint(cfg);
@@ -88,7 +97,8 @@ export function isCacheValid(
     fp.detectionModel === current.detectionModel &&
     fp.llmModel === current.llmModel &&
     fp.temperature === current.temperature &&
-    fp.promptVersion === current.promptVersion
+    fp.promptVersion === current.promptVersion &&
+    fp.vision === current.vision
   );
 }
 

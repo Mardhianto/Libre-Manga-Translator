@@ -51,12 +51,25 @@ export function buildOpenAITextRequest(
   budget?: OutputBudget,
   /** Verified live: the only thinking lever `/v1` honours on Ollama. */
   disableThinking = false,
+  /** Data URLs: data:image/jpeg;base64,... */
+  images?: string[],
 ) {
+  const userContent =
+    images && images.length > 0
+      ? [
+          { type: "text", text: userPrompt },
+          ...images.map((url) => ({
+            type: "image_url" as const,
+            image_url: { url },
+          })),
+        ]
+      : userPrompt;
+
   const body: Record<string, unknown> = {
     model,
     messages: [
       { role: "system", content: systemPrompt },
-      { role: "user", content: userPrompt },
+      { role: "user", content: userContent },
     ],
     temperature,
     max_tokens: budget?.maxTokens ?? 4096,
@@ -104,12 +117,23 @@ export function buildOllamaChatRequest(
   options: OllamaChatRequestOptions,
   schema?: object,
   mode: ResponseFormatMode = schema ? "json_schema" : "json_object",
+  /** Data URLs; converted to raw base64 for the native API. */
+  images?: string[],
 ) {
+  const userMessage: Record<string, unknown> = {
+    role: "user",
+    content: userPrompt,
+  };
+  if (images && images.length > 0) {
+    // Ollama's native API rejects the `data:image/...;base64,` prefix.
+    userMessage.images = images.map(stripDataUrlPrefix);
+  }
+
   const body: Record<string, unknown> = {
     model,
     messages: [
       { role: "system", content: systemPrompt },
-      { role: "user", content: userPrompt },
+      userMessage,
     ],
     stream: false,
     // Keeps the weights (and the KV cache) resident between pages instead of
@@ -176,4 +200,11 @@ export function resolveChatEndpoint(
  */
 function originOf(host: string): string {
   return host.replace(/\/(?:api\/v\d+|api|v\d+)$/i, "");
+}
+
+/** Raw base64 without the `data:<mime>;base64,` prefix Ollama rejects. */
+function stripDataUrlPrefix(image: string): string {
+  if (!image.startsWith("data:")) return image;
+  const comma = image.indexOf(",");
+  return comma === -1 ? image : image.slice(comma + 1);
 }

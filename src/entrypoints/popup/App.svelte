@@ -67,6 +67,8 @@
   let geminiModel = $state(DefaultConfig.geminiModels[0].id);
   let llmModel = $state(DefaultConfig.llmModels[0].id);
   let llmTemperature = $state(DefaultConfig.llmTemperature);
+  let llmVision = $state(DefaultConfig.llmVision);
+  let serverVision = $state(DefaultConfig.serverVision);
   let serverHost = $state(DefaultConfig.serverHost);
   let serverSchema = $state(DefaultConfig.serverSchema);
   let serverModel = $state(DefaultConfig.serverModel);
@@ -162,6 +164,8 @@
           "local:cached-llms",
           "sync:llm-model",
           "sync:llm-temperature",
+          "sync:llm-vision",
+          "local:server-vision",
           "local:server-host",
           "local:server-schema",
           "local:server-model",
@@ -200,6 +204,8 @@
       cachedLlms = Array.isArray(saved["local:cached-llms"]) ? saved["local:cached-llms"] : [];
       llmModel = normalizeLlmModel(saved["sync:llm-model"] ?? llmModel);
       llmTemperature = saved["sync:llm-temperature"] ?? llmTemperature;
+      llmVision = saved["sync:llm-vision"] ?? llmVision;
+      serverVision = saved["local:server-vision"] ?? serverVision;
       serverHost = saved["local:server-host"] ?? serverHost;
       serverSchema = saved["local:server-schema"] ?? serverSchema;
       serverModel = saved["local:server-model"] ?? serverModel;
@@ -247,6 +253,8 @@
       { key: "local:custom-fonts", value: $state.snapshot(customFonts) },
       { key: "sync:llm-model", value: llmModel },
       { key: "sync:llm-temperature", value: llmTemperature },
+      { key: "sync:llm-vision", value: llmVision },
+      { key: "local:server-vision", value: serverVision },
       { key: "local:server-host", value: serverHost },
       { key: "local:server-schema", value: serverSchema },
       { key: "local:server-model", value: serverModel },
@@ -303,7 +311,8 @@
       detectionMinConfidence, skipBboxRefining, autoTranslate, autoTranslateConcurrency,
       ocrMinConfidence, ocrEngine, scriptGate, geminiKey, geminiModel, sourceLang, targetLang,
       detectionModel, currentMode, seriesContext.seriesName, seriesContext.summary, seriesContext.dictionary,
-      textFont, customFonts.length, inpaintMethod, alwaysInpaint, llmModel, llmTemperature, serverHost, serverSchema,
+      textFont, customFonts.length, inpaintMethod, alwaysInpaint, llmModel, llmTemperature, llmVision,
+      serverVision, serverHost, serverSchema,
       serverModel, useServerApiKey, serverApiKey, customRules.length,
     ];
     debouncedSave();
@@ -774,6 +783,11 @@
           bind:scriptGate
           bind:ocrEngine
           sourceLang={sourceLang}
+          vision={currentMode === "webgpu"
+            ? llmVision
+            : currentMode === "api"
+              ? serverVision
+              : false}
         />
 
         <div class="panel-card !p-2.5">
@@ -781,6 +795,8 @@
             {currentMode}
             bind:llmModel
             bind:llmTemperature
+            bind:llmVision
+            bind:serverVision
             bind:serverHost
             bind:serverSchema
             bind:serverModel

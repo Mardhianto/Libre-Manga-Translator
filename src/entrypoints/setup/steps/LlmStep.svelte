@@ -2,6 +2,7 @@
   import { fly } from "svelte/transition";
   import { onMount } from "svelte";
   import {
+    Check,
     Download,
     LoaderCircle,
     CircleCheck,
@@ -9,7 +10,7 @@
     ChevronRight,
     Square,
   } from "lucide-svelte";
-  import { DefaultConfig } from "@/lib/configs";
+  import { DefaultConfig, modelSupportsVision } from "@/lib/configs";
   import { createLlmEngine } from "@/lib/llm-engine";
   import { checkWebGPUFeature } from "@/lib/hardware";
   import type { MLCEngine } from "@mlc-ai/web-llm";
@@ -17,10 +18,12 @@
 
   let {
     selectedLlmModel = $bindable(DefaultConfig.llmModels[0].id),
+    llmVision = $bindable(DefaultConfig.llmVision),
     onBack,
     onNext,
   }: {
     selectedLlmModel?: string;
+    llmVision?: boolean;
     onBack: () => void;
     onNext: () => void;
   } = $props();
@@ -65,6 +68,11 @@
       // Probe unavailable, keep existing cache state
     }
   }
+
+  // A model switch must not keep a setting that cannot work.
+  $effect(() => {
+    if (!modelSupportsVision(selectedLlmModel)) llmVision = false;
+  });
 
   // Watch for model selection changes and update UI accordingly
   $effect(() => {
@@ -205,6 +213,35 @@
       </button>
     {/each}
   </div>
+
+  <label class="flex items-start gap-2.5 cursor-pointer group select-none">
+    <div class="relative flex items-center shrink-0 mt-0.5">
+      <input
+        type="checkbox"
+        bind:checked={llmVision}
+        disabled={!modelSupportsVision(selectedLlmModel)}
+        class="peer sr-only"
+      />
+      <div
+        class="h-4 w-4 rounded-[4px] border border-[var(--border-line)] bg-[var(--bg-void)] peer-checked:bg-[var(--accent-amber)] peer-checked:border-[var(--accent-amber)] peer-disabled:opacity-40 transition-all flex items-center justify-center"
+      >
+        <Check
+          size={11}
+          class="text-[#05040b] scale-0 peer-checked:scale-100 transition-transform stroke-[3]"
+        />
+      </div>
+    </div>
+    <span
+      class="text-xs font-medium text-[var(--text-primary)] group-hover:text-[var(--accent-amber)] transition-colors"
+    >
+      Enable Vision Mode
+      <span class="block text-[10px] text-[var(--text-dim)] font-normal leading-snug mt-0.5">
+        {modelSupportsVision(selectedLlmModel)
+          ? "Skips OCR and the script gate. Crops are read by the in-browser model."
+          : "The selected model is text-only. Choose Other capable Model to enable this."}
+      </span>
+    </span>
+  </label>
 
   {#if !llmDone}
     <button
