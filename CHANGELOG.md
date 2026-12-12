@@ -1,6 +1,33 @@
 # Changelog
 
-## v1.0.6 — November 2026
+## v1.1.0 - December 12, 2026
+
+Opt-in Vision translation for API Mode (per-box crops instead of OCR text), plus a second Quality inpainting model (AOT-GAN) with a shared patch pipeline and per-model controls. Local vision is hidden and disabled in this build.
+
+### Added
+
+- **Opt-in Vision mode (API; Gemini unchanged):** “Enable Vision Mode” in API Mode sends per-box image crops to the model instead of relying on OCR text. Gemini vision behavior is unchanged.
+- **Vision batching and safeguards:** adaptive batching (6 crops per request for API), one correction retry per batch, unresolved batches fail the page, and partial pages are never cached.
+- **API vision is user-declared:** LMT has no model metadata for arbitrary servers, so it never enables vision automatically.
+- **Vision cache fingerprinting:** cache keys include the API vision setting (`local:server-vision`) so enabling/disabling Vision invalidates stale page caches; Local always contributes `false` while gated.
+- **AOT-GAN Quality inpainting model:** opt-in alternative to LaMa (`sync:inpaint-model = "lama" | "aot"`, default `lama`; `sync:inpaint-method` stays `fast | quality`). ~22 MB MIT weights (ogkalu/aot-inpainting), configurable via `WXT_AOT_INPAINT_MODEL_REPO`, verified against pinned `aot.onnx` SHA-256.
+- **AOT inference wrapper:** NCHW `[-1,1]` normalization with holes zeroed after normalization, decode `(out + 1) * 127.5`, mask-only composite, 128–1024 px patches snapped to 64 px/mod-8 buckets, edge-replicated padding, WebGPU-first with one automatic WASM rebuild per release cycle.
+- **Per-model inpaint controls:** LaMa/AOT-GAN chips in Settings, popup, sidebar, and setup wizard with explicit Download/Pause/Resume/Stop and cache probes; selecting Quality never auto-downloads.
+- **Model-aware inpaint provenance:** `InpaintRegionResult.model`, `modelError` / `modelStage`, and `inpaintStats.aot` surfaced in the Debug panel.
+
+### Changed
+
+- **Page cache fingerprint (inpaint):** includes `inpaintMethod` + `inpaintModel`; legacy entries default to `fast` / `lama`.
+- **Shared inpaint cluster planner:** LaMa and AOT share merge/crop/snap/mask mechanics in `src/lib/inpaint/patch-plan.ts`.
+- **Inpaint session lifecycle:** `OFFSCREEN_GPU_STATE_CHANGED` releases both Quality sessions.
+- **Vision request flow (API):** translation can use cropped image inputs with batch merge and diagnostics preserved in Debug output.
+- **Local vision hidden/disabled:** removed the Local **Enable Vision Mode** checkbox and Local vision help text. `LOCAL_VISION_ENABLED = false` forces `sync:llm-vision` off in content, offscreen, and the cache fingerprint, so a storage edit cannot enable crops, and a saved Local model choice falls back to a text-only model. The Local pipeline code remains for a future re-enable.
+
+### Fixed
+
+- **Missing Quality weights:** offscreen probes the selected model spec, runs the Fast ladder without a silent fetch, and flips `sync:inpaint-method` back to `fast` while preserving the user’s model choice.
+
+## v1.0.6 - November 19, 2026
 
 Vertical Japanese OCR orientation classification via ink-band and pulse evidence, native Ollama schema with dynamic context window auto-growth and thinking suppression, LM Studio endpoint normalization and loaded-window probing, isolated document-level alert host with stacking context fixes, auto-translate failure budgets and automatic streak pausing, unified request retry and backoff across LLM backends, page cache fingerprinting on configuration changes, targeted single-round translation self-correction, overlay boundary containment across all floating controls and bubble boxes, and cleaned scan reuse with manual inpaint patch persistence.
 
@@ -53,7 +80,7 @@ Vertical Japanese OCR orientation classification via ink-band and pulse evidence
 - Added scripts `scripts/ollama-live-check.ts` and `scripts/lmstudio-live-check.ts` for live server verification
 - Added unit test suites for prompt budget, series context store, OCR orientation, OCR lines, page cache, correction, request retry, and Gemini requests
 
-## v1.0.5 — November 2026
+## v1.0.5 — November 9, 2026
 
 Fine-grained GPU acceleration control across all ONNX and LLM stages, expanded local LLM lineup with shader-f16 feature filtering, real job timeouts with active abort signals, anti-smear inpainting for outlined text, split series context storage with sync quota protection, and enhanced OCR Auto-Detect with transparent LLM diagnostics.
 
@@ -91,7 +118,7 @@ Fine-grained GPU acceleration control across all ONNX and LLM stages, expanded l
 - Added `src/lib/series-context.ts` pure business logic model and `src/lib/series-context-store.ts` persistence layer
 - Added unit tests for GPU policy (`tests/unit/gpu-policy.test.ts`), WebLLM release (`tests/unit/webllm-release.test.ts`), series context (`tests/unit/series-context.test.ts`), and outlined inpainting (`tests/unit/inpaint-ladder.test.ts`)
 
-## v1.0.4 — November 2026
+## v1.0.4 — November 2, 2026
 
 Firefox compatibility enhancements, canvas support for manga readers, improved overlay interaction, and reliability fixes across the translation pipeline.
 

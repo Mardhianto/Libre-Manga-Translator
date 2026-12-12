@@ -30,6 +30,10 @@ export const env = {
   // Inpaint models (dynamic-axes LaMa for WebGPU trial)
   lamaInpaintModelRepo:
     metaEnv.WXT_LAMA_INPAINT_MODEL_REPO || "ogkalu/lama-manga-onnx-dynamic",
+  // AOT-GAN inpaint model (Quality alternative to LaMa). Hugging Face repo
+  // id; weights are `aot.onnx`. Override to host your own weights.
+  aotInpaintModelRepo:
+    metaEnv.WXT_AOT_INPAINT_MODEL_REPO || "ogkalu/aot-inpainting",
 
   // Script gate model (Apache-2.0)
   gateModelRepo:

@@ -11,7 +11,7 @@ import * as Registry from "./translation-registry";
 import { mount, unmount } from "svelte";
 import { ShadowRootContentScriptUi, storage } from "#imports";
 import { getSiteRule, resolveActiveSiteRule } from "@/lib/adapters";
-import { DefaultConfig, modelSupportsVision, normalizeDetectionModel, resolveLangGroup } from "@/lib/configs";
+import { DefaultConfig, LOCAL_VISION_ENABLED, modelSupportsVision, normalizeDetectionModel, normalizeLlmModel, resolveLangGroup } from "@/lib/configs";
 import { logDebugEntry, updateDebugEntry } from "./debug";
 import {
   createImageObservers,
@@ -42,6 +42,7 @@ import {
   readCurrentFingerprint,
   isCacheValid,
 } from "@/lib/cache/page-cache";
+import { VISION_BATCH_API, VISION_BATCH_LOCAL } from "@/lib/vision/crops";
 import "@/assets/app.css";
 
 const srcKey = (src: string) =>
@@ -211,6 +212,8 @@ export default defineContentScript({
       "sync:current-mode",
       "sync:llm-vision",
       "local:server-vision",
+      "sync:inpaint-method",
+      "sync:inpaint-model",
     ] as const;
 
     const unwatchFns = WATCHED_SETTINGS.map((key) =>
@@ -527,6 +530,11 @@ export default defineContentScript({
                     "local:server-model",
                     "sync:llm-vision",
                     "local:server-vision",
+                    // Fingerprint fields. `readCurrentFingerprint()` reads these
+                    // too; omitting them here saved every Quality page as
+                    // Fast/LaMa and made the next reopen a cache miss.
+                    "sync:inpaint-method",
+                    "sync:inpaint-model",
                   ]);
                   const cfg = Object.fromEntries(
                     cfgItems.map((i) => [i.key, i.value]),
@@ -579,11 +587,14 @@ export default defineContentScript({
                     detectionModel: normalizeDetectionModel(
                       (cfg["sync:detection-model"] as string | undefined) ?? DefaultConfig.detectionModels[0].id,
                     ),
-                    llmModel: (cfg["sync:llm-model"] as string | undefined) ?? undefined,
+                    llmModel: normalizeLlmModel(
+                      cfg["sync:llm-model"] as string | undefined,
+                    ),
                     serverModel: (cfg["local:server-model"] as string | undefined) ?? undefined,
-                    // Which path this page actually used: a Local flag without
-                    // a vision-capable model is not effective, and Gemini is
-                    // always image-based.
+                    // Which path this page actually used: Local vision is
+                    // disabled for now (API vision is the only exposed path),
+                    // a vision flag without a vision-capable model is not
+                    // effective, and Gemini is always image-based.
                     vision:
                       curMode === "gemini"
                         ? true
@@ -592,7 +603,8 @@ export default defineContentScript({
                               cfg["local:server-vision"] ??
                                 DefaultConfig.serverVision,
                             )
-                          : Boolean(
+                          : LOCAL_VISION_ENABLED &&
+                            Boolean(
                               cfg["sync:llm-vision"] ??
                                 DefaultConfig.llmVision,
                             ) &&
@@ -642,9 +654,13 @@ export default defineContentScript({
                       ocrEngine:
                         (runtime["sync:ocr-engine"] as string | undefined) ??
                         DefaultConfig.ocrEngine,
-                      llmModel: runtime["sync:llm-model"] as string | undefined,
+                      llmModel: normalizeLlmModel(
+                        runtime["sync:llm-model"] as string | undefined,
+                      ),
                       llmTemperature: runtime["sync:llm-temperature"] as number | undefined,
-                      llmVision: runtime["sync:llm-vision"] as boolean | undefined,
+                      llmVision: LOCAL_VISION_ENABLED
+                        ? (runtime["sync:llm-vision"] as boolean | undefined)
+                        : false,
                       serverVision: runtime["local:server-vision"] as boolean | undefined,
                       serverHost: runtime["local:server-host"] as string | undefined,
                       serverSchema: runtime["local:server-schema"] as string | undefined,
@@ -753,7 +769,9 @@ export default defineContentScript({
                         debugCtx.vision && curMode !== "gemini"
                           ? Math.ceil(
                               bboxes.length /
-                                (curMode === "webgpu" ? 2 : 6),
+                                (curMode === "webgpu"
+                                  ? VISION_BATCH_LOCAL
+                                  : VISION_BATCH_API),
                             )
                           : undefined,
                       gate: gate
@@ -916,6 +934,9 @@ export default defineContentScript({
                           lama: res.regions.filter(
                             (r) => r.method === "lama",
                           ).length,
+                          aot: res.regions.filter(
+                            (r) => r.method === "aot",
+                          ).length,
                           telea: res.regions.filter(
                             (r) => r.method === "telea",
                           ).length,
@@ -934,35 +955,36 @@ export default defineContentScript({
                     // Attach inpainting details to the translate debug entry (same src).
                     const debugId = debugEntryIdBySrc.get(src);
                     if (debugId) {
-                      // A size skip carries an explanatory note in lamaError; it is
-                      // not a model failure, so it must not mask (or fake) one.
-                      const inpaintLamaError = res.regions
-                        ?.filter((r) => r.lamaStage !== "skipped-size")
-                        .map((r) => r.lamaError)
+                      // A size skip carries an explanatory note; it is not a
+                      // model failure, so it must not mask (or fake) one.
+                      const inpaintModelError = res.regions
+                        ?.filter((r) => r.modelStage !== "skipped-size")
+                        .map((r) => r.modelError)
                         .find((e): e is string => !!e);
-                      // Only the Quality path stamps lamaStage, so a Fast run logs none.
-                      const lamaStages = res.regions?.some((r) => r.lamaStage)
+                      // Only the Quality path stamps modelStage, so a Fast run logs none.
+                      const modelStages = res.regions?.some((r) => r.modelStage)
                         ? {
                             painted: res.regions.filter(
-                              (r) => r.lamaStage === "painted",
+                              (r) => r.modelStage === "painted",
                             ).length,
                             skippedSize: res.regions.filter(
-                              (r) => r.lamaStage === "skipped-size",
+                              (r) => r.modelStage === "skipped-size",
                             ).length,
                             failed: res.regions.filter(
-                              (r) => r.lamaStage === "failed",
+                              (r) => r.modelStage === "failed",
                             ).length,
                             notAttempted: res.regions.filter(
-                              (r) => r.lamaStage === "not-attempted",
+                              (r) => r.modelStage === "not-attempted",
                             ).length,
                           }
                         : undefined;
                       await updateDebugEntry(debugId, {
                         inpaintMethod,
+                        inpaintModel: res.model,
                         inpaintStats,
                         inpaintError: res.error,
-                        inpaintLamaError,
-                        lamaStages,
+                        inpaintModelError,
+                        modelStages,
                         timing: { inpaint: inpaintMs },
                       });
                     }

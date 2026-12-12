@@ -14,7 +14,14 @@
   import { DefaultConfig } from "@/lib/configs";
   import { isArtifactCached } from "@/lib/utils";
   import {
-    lamaDownloadJob,
+    INPAINT_MODELS,
+    INPAINT_MODEL_ORDER,
+    inpaintModelSpec,
+    pickCachedInpaintModel,
+  } from "@/lib/inpaint/models";
+  import { normalizeInpaintModel, type InpaintModel } from "@/lib/inpaint/types";
+  import {
+    inpaintDownloadJob,
     startManagedDownload,
     pauseManagedDownload,
     discardManagedDownload,
@@ -25,110 +32,153 @@
 
   let {
     selectedInpaintMethod = $bindable("fast"),
+    selectedInpaintModel = $bindable(DefaultConfig.inpaintModel),
     onBack,
     onComplete,
   }: {
     selectedInpaintMethod?: "fast" | "quality";
+    selectedInpaintModel?: string;
     onBack: () => void;
     onComplete: () => void;
   } = $props();
 
-  let lamaDownloading = $state(false);
-  let lamaPaused = $state(false);
-  let lamaDownloaded = $state(false);
-  let lamaProgress = $state(0);
-  let lamaProgressText = $state("");
-  let lamaError = $state<string | null>(null);
-  let prevInpaintMethod = untrack(() => selectedInpaintMethod);
-  let unsubProgress: (() => void) | null = null;
+  const spec = $derived(inpaintModelSpec(selectedInpaintModel));
 
-  const dlKey = (): string => lamaDownloadJob().key;
+  let modelDownloading = $state(false);
+  let modelPaused = $state(false);
+  let modelDownloaded = $state(false);
+  let modelChecked = $state(false);
+  let modelProgress = $state(0);
+  let modelProgressText = $state("");
+  let modelError = $state<string | null>(null);
+  let prevInpaintMethod = untrack(() => selectedInpaintMethod);
+  let prevInpaintModel = untrack(() => selectedInpaintModel);
+  let unsubProgress: (() => void) | null = null;
+  /** An explicit chip click wins over cached-model auto-selection. */
+  let userPickedModel = false;
+  // Guards stale probes when auto-selection changes the model mid-probe.
+  let probeSeq = 0;
 
   /** Fold a background-manager snapshot into this step's status UI. */
-  function applyLamaSnap(snap: ManagedDownloadSnapshot) {
-    if (snap.key !== dlKey()) return;
+  function applyModelSnap(snap: ManagedDownloadSnapshot) {
+    if (snap.key !== spec.downloadKey) return;
     if (snap.status === "downloading" || snap.status === "paused" || snap.status === "error") {
-      lamaDownloading = snap.status === "downloading";
-      lamaPaused = snap.status === "paused";
-      lamaError = snap.status === "error" ? (snap.error ?? "Failed to download LaMa model weights.") : null;
-      lamaProgress = Math.round(snap.fraction * 100);
+      modelDownloading = snap.status === "downloading";
+      modelPaused = snap.status === "paused";
+      modelError = snap.status === "error" ? (snap.error ?? `Failed to download ${spec.label} model weights.`) : null;
+      modelProgress = Math.round(snap.fraction * 100);
       if (snap.status === "paused") {
-        lamaProgressText = `Paused at ${lamaProgress}% — resume to continue.`;
+        modelProgressText = `Paused at ${modelProgress}% — resume to continue.`;
       } else if (snap.status === "downloading") {
-        lamaProgressText = `${(snap.loaded / 1024 / 1024).toFixed(1)} MB${snap.total > 0 ? ` / ${(snap.total / 1024 / 1024).toFixed(1)} MB` : ""}`;
+        modelProgressText = `${(snap.loaded / 1024 / 1024).toFixed(1)} MB${snap.total > 0 ? ` / ${(snap.total / 1024 / 1024).toFixed(1)} MB` : ""}`;
       }
     } else if (snap.status === "done") {
-      lamaDownloading = false;
-      lamaPaused = false;
-      void checkLamaStatus();
+      modelDownloading = false;
+      modelPaused = false;
+      void checkModelStatus();
     } else {
       // idle (discarded via Stop): reset progress UI.
-      lamaDownloading = false;
-      lamaPaused = false;
-      lamaProgress = 0;
-      lamaProgressText = "Download stopped.";
+      modelDownloading = false;
+      modelPaused = false;
+      modelProgress = 0;
+      modelProgressText = "Download stopped.";
     }
   }
 
   async function refreshDl() {
     const all = await getManagedDownloads();
-    applyLamaSnap(all[dlKey()]);
+    applyModelSnap(all[spec.downloadKey]);
   }
 
-  async function checkLamaStatus(): Promise<boolean> {
-    lamaError = null;
-    if (selectedInpaintMethod !== "quality") {
-      lamaDownloaded = false;
-      return false;
-    }
-    const cached = await isArtifactCached(
-      DefaultConfig.lamaRepo,
-      DefaultConfig.lamaModelPath,
-    );
-    lamaDownloaded = cached;
+  async function checkModelStatus(): Promise<boolean> {
+    modelError = null;
+    const seq = ++probeSeq;
+    const wanted = spec;
+    const cached = await isArtifactCached(wanted.repo, wanted.path);
+    if (seq !== probeSeq) return modelDownloaded;
+    modelChecked = true;
+    // The pipeline only consumes the weights in Quality mode; the Quality
+    // option's badge still reflects the selected model's download size.
+    modelDownloaded =
+      selectedInpaintMethod === "quality" ? cached : false;
     return cached;
+  }
+
+  /**
+   * Prefer weights already on disk. The wizard opens with the stored model
+   * (default LaMa), so a cached AOT used to show 207 MB and ask for a second
+   * download. Both cached → keep the current choice; explicit chip click wins.
+   */
+  async function autoSelectCachedModel() {
+    if (userPickedModel) return;
+    const current = normalizeInpaintModel(selectedInpaintModel);
+    const flags: Partial<Record<InpaintModel, boolean>> = {};
+    await Promise.all(
+      INPAINT_MODEL_ORDER.map(async (id) => {
+        const model = INPAINT_MODELS[id];
+        flags[id] = await isArtifactCached(model.repo, model.path);
+      }),
+    );
+    const picked = pickCachedInpaintModel(current, flags);
+    if (picked !== current) selectedInpaintModel = picked;
   }
 
   // Opt-in downloads owned by the background manager (same contract as the
   // other wizard steps) — pausing here can resume in popup/sidebar and
   // vice versa. The cache probe stays the source of truth for completion.
-  async function startLamaDownload() {
+  async function startModelDownload() {
     if (selectedInpaintMethod !== "quality") return;
-    if (lamaDownloading) return;
-    lamaDownloading = true;
-    lamaPaused = false;
-    lamaError = null;
-    lamaProgressText = "Connecting...";
+    if (modelDownloading) return;
+    modelDownloading = true;
+    modelPaused = false;
+    modelError = null;
+    modelProgressText = "Connecting...";
     try {
-      await startManagedDownload(lamaDownloadJob());
-      await checkLamaStatus();
+      await startManagedDownload(inpaintDownloadJob(selectedInpaintModel));
+      await checkModelStatus();
     } catch (err: any) {
-      lamaError = err?.message ?? "Failed to download LaMa model weights.";
-      lamaDownloading = false;
+      modelError = err?.message ?? `Failed to download ${spec.label} model weights.`;
+      modelDownloading = false;
     }
     await refreshDl();
   }
 
-  async function pauseLamaDownload() {
-    if (!lamaDownloading || lamaPaused) return;
-    await pauseManagedDownload(dlKey());
+  async function pauseModelDownload() {
+    if (!modelDownloading || modelPaused) return;
+    await pauseManagedDownload(spec.downloadKey);
     await refreshDl();
   }
 
-  async function stopLamaDownload() {
-    await discardManagedDownload(dlKey());
-    lamaPaused = false;
-    lamaDownloading = false;
-    lamaProgress = 0;
-    lamaProgressText = "Download stopped.";
-    lamaError = null;
+  async function stopModelDownload() {
+    await discardManagedDownload(spec.downloadKey);
+    modelPaused = false;
+    modelDownloading = false;
+    modelProgress = 0;
+    modelProgressText = "Download stopped.";
+    modelError = null;
+  }
+
+  function selectModel(model: string) {
+    if (selectedInpaintModel === model) return;
+    userPickedModel = true;
+    selectedInpaintModel = model;
+    modelChecked = false;
+    modelDownloaded = false;
+    modelDownloading = false;
+    modelPaused = false;
+    modelProgress = 0;
+    modelProgressText = "";
+    modelError = null;
+    void checkModelStatus();
+    void refreshDl();
   }
 
   // Opt-in downloads: check cache on entry / method switch, never auto-fetch.
   onMount(() => {
-    checkLamaStatus();
+    void autoSelectCachedModel();
+    void checkModelStatus();
     void refreshDl();
-    unsubProgress = onManagedDownloadProgress(applyLamaSnap);
+    unsubProgress = onManagedDownloadProgress(applyModelSnap);
   });
 
   onDestroy(() => {
@@ -138,13 +188,21 @@
   $effect(() => {
     if (selectedInpaintMethod && selectedInpaintMethod !== prevInpaintMethod) {
       prevInpaintMethod = selectedInpaintMethod;
-      lamaDownloaded = false;
-      lamaPaused = false;
-      lamaDownloading = false;
-      lamaProgress = 0;
-      lamaProgressText = "";
-      lamaError = null;
-      checkLamaStatus();
+      modelDownloaded = false;
+      modelPaused = false;
+      modelDownloading = false;
+      modelProgress = 0;
+      modelProgressText = "";
+      modelError = null;
+      checkModelStatus();
+      void refreshDl();
+    }
+  });
+
+  $effect(() => {
+    if (selectedInpaintModel && selectedInpaintModel !== prevInpaintModel) {
+      prevInpaintModel = selectedInpaintModel;
+      void checkModelStatus();
       void refreshDl();
     }
   });
@@ -165,7 +223,7 @@
     <button
       type="button"
       onclick={() => (selectedInpaintMethod = "fast")}
-      disabled={lamaDownloading || lamaPaused}
+      disabled={modelDownloading || modelPaused}
       class="w-full p-3.5 rounded-xl border text-left cursor-pointer transition-all disabled:opacity-60 disabled:cursor-not-allowed flex items-start justify-between gap-3 bg-[var(--bg-void)]
         {selectedInpaintMethod === 'fast'
         ? 'border-[var(--accent-cyan)] shadow-[0_0_14px_var(--accent-cyan-glow)]'
@@ -209,7 +267,7 @@
     <button
       type="button"
       onclick={() => (selectedInpaintMethod = "quality")}
-      disabled={lamaDownloading || lamaPaused}
+      disabled={modelDownloading || modelPaused}
       class="w-full p-3.5 rounded-xl border text-left cursor-pointer transition-all disabled:opacity-60 disabled:cursor-not-allowed flex items-start justify-between gap-3 bg-[var(--bg-void)]
         {selectedInpaintMethod === 'quality'
         ? 'border-[var(--accent-cyan)] shadow-[0_0_14px_var(--accent-cyan-glow)]'
@@ -222,11 +280,17 @@
               ? 'text-[var(--accent-cyan)]'
               : 'text-[var(--text-primary)]'}"
           >
-            Quality (LaMa Redraw)
+            Quality (Neural Redraw)
           </span>
-          <span class="badge-cyber text-[9px] !py-0.5 !px-1.5">
-            ~207 MB
-          </span>
+          {#if !modelChecked}
+            <span class="badge-cyber text-[9px] !py-0.5 !px-1.5">
+              checking…
+            </span>
+          {:else}
+            <span class="badge-cyber text-[9px] !py-0.5 !px-1.5">
+              {spec.sizeLabel}
+            </span>
+          {/if}
         </div>
         <p
           class="text-[11px] leading-snug {selectedInpaintMethod === 'quality'
@@ -251,53 +315,82 @@
     </button>
   </div>
 
-  <!-- Download Card / Status -->
+  <!-- Model Chooser (Quality only) -->
   {#if selectedInpaintMethod === "quality"}
+    <div class="grid grid-cols-2 gap-2">
+      {#each INPAINT_MODEL_ORDER as id}
+        {@const model = INPAINT_MODELS[id]}
+        {@const isActive = selectedInpaintModel === id}
+        <button
+          type="button"
+          onclick={() => selectModel(id)}
+          disabled={modelDownloading || modelPaused}
+          class="p-2.5 rounded-lg border text-left transition-all cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed
+          {isActive
+            ? 'border-[var(--accent-emerald)] bg-[var(--surface-panel-alt)]'
+            : 'border-[var(--border-line)] bg-[var(--bg-void)] hover:border-[var(--border-line)]/80'}"
+        >
+          <div class="flex items-center justify-between gap-1 mb-0.5">
+            <span class="block font-semibold text-[11px] {isActive ? 'text-[var(--accent-emerald)]' : 'text-[var(--text-primary)]'}">
+              {model.label}
+            </span>
+            <span class="badge-cyber {isActive ? 'is-emerald' : 'is-cyan'} text-[9px] !py-0.5 !px-1.5">
+              {model.sizeLabel}
+            </span>
+          </div>
+          <span class="block text-[10px] leading-tight text-[var(--text-muted)]">
+            {model.description}
+          </span>
+        </button>
+      {/each}
+    </div>
+
+    <!-- Download Card / Status -->
     <div
       class="flex flex-col gap-2 p-3.5 rounded-xl border transition-colors bg-[var(--bg-void)]
-        {lamaDownloaded
+        {modelDownloaded
         ? 'border-[var(--accent-emerald)]/40'
-        : lamaError
+        : modelError
           ? 'border-[var(--accent-rose)]/40'
-          : lamaDownloading
+          : modelDownloading
             ? 'border-[var(--accent-cyan)]/40'
             : 'border-[var(--border-line)]'}"
     >
       <div class="flex items-center justify-between gap-2">
         <div class="flex items-center gap-2 min-w-0">
-          {#if lamaPaused}
+          {#if modelPaused}
             <Pause size={15} class="text-[var(--accent-amber)] shrink-0" />
             <span class="text-xs font-medium text-[var(--accent-amber)] truncate">
-              {lamaProgressText || `Paused at ${lamaProgress}%`}
+              {modelProgressText || `Paused at ${modelProgress}%`}
             </span>
-          {:else if lamaDownloading}
+          {:else if modelDownloading}
             <LoaderCircle size={15} class="animate-spin text-[var(--accent-cyan)] shrink-0" />
             <span class="text-xs font-medium text-[var(--accent-cyan)] truncate">
-              Downloading LaMa weights (~207 MB)...
+              Downloading {spec.label} weights ({spec.sizeLabel})...
             </span>
-          {:else if lamaDownloaded}
+          {:else if modelDownloaded}
             <CircleCheck size={15} class="text-[var(--accent-emerald)] shrink-0" />
             <span class="text-xs font-medium text-[var(--text-primary)] truncate">
-              LaMa weights cached and ready.
+              {spec.label} weights cached and ready.
             </span>
-          {:else if lamaError}
+          {:else if modelError}
             <CircleAlert size={15} class="text-[var(--accent-rose)] shrink-0" />
             <span class="text-xs text-[var(--accent-rose)] truncate">
-              {lamaError}
+              {modelError}
             </span>
           {:else}
             <Download size={15} class="text-[var(--text-dim)] shrink-0" />
             <span class="text-xs text-[var(--text-muted)] truncate">
-              LaMa weights (~207 MB) not yet downloaded — you choose when to download.
+              {spec.label} weights ({spec.sizeLabel}) not yet downloaded — you choose when to download.
             </span>
           {/if}
         </div>
 
         <div class="flex items-center gap-1.5 shrink-0">
-          {#if lamaDownloading && !lamaPaused}
+          {#if modelDownloading && !modelPaused}
             <button
               type="button"
-              onclick={pauseLamaDownload}
+              onclick={pauseModelDownload}
               title="Pause download (keeps progress)"
               class="btn-ghost !py-1 !px-2.5 text-xs shrink-0 cursor-pointer flex items-center gap-1"
             >
@@ -306,17 +399,17 @@
             </button>
             <button
               type="button"
-              onclick={stopLamaDownload}
+              onclick={stopModelDownload}
               title="Stop download (discards progress)"
               class="btn-ghost !py-1 !px-2.5 text-xs shrink-0 cursor-pointer flex items-center gap-1"
             >
               <Square size={13} />
               Stop
             </button>
-          {:else if lamaPaused}
+          {:else if modelPaused}
             <button
               type="button"
-              onclick={startLamaDownload}
+              onclick={startModelDownload}
               title="Resume download from where it paused"
               class="btn-primary !py-1 !px-2.5 text-xs font-bold shrink-0 cursor-pointer flex items-center gap-1"
             >
@@ -325,26 +418,26 @@
             </button>
             <button
               type="button"
-              onclick={stopLamaDownload}
+              onclick={stopModelDownload}
               title="Stop download (discards progress)"
               class="btn-ghost !py-1 !px-2.5 text-xs shrink-0 cursor-pointer flex items-center gap-1"
             >
               <Square size={13} />
               Stop
             </button>
-          {:else if !lamaDownloaded && !lamaError}
+          {:else if !modelDownloaded && !modelError}
             <button
               type="button"
-              onclick={startLamaDownload}
+              onclick={startModelDownload}
               class="btn-primary !py-1 !px-2.5 text-xs font-bold shrink-0 cursor-pointer flex items-center gap-1"
             >
               <Download size={13} />
               Download Now
             </button>
-          {:else if lamaError}
+          {:else if modelError}
             <button
               type="button"
-              onclick={startLamaDownload}
+              onclick={startModelDownload}
               class="btn-ghost !py-1 !px-2.5 text-xs shrink-0 cursor-pointer flex items-center gap-1"
             >
               <Play size={13} />
@@ -354,19 +447,19 @@
         </div>
       </div>
 
-      {#if lamaDownloading || lamaPaused}
+      {#if modelDownloading || modelPaused}
         <div class="space-y-1">
           <div
             class="h-1.5 bg-[var(--surface-panel)] rounded-full overflow-hidden border border-[var(--border-faint)]"
           >
             <div
               class="h-full bg-[var(--accent-cyan)] shadow-[0_0_8px_var(--accent-cyan-glow)] rounded-full transition-all duration-300"
-              style="width: {lamaProgress}%"
+              style="width: {modelProgress}%"
             ></div>
           </div>
           <div class="flex justify-between text-[10px] text-[var(--text-dim)] font-mono">
-            <span>{lamaProgressText}</span>
-            <span>{lamaProgress}%</span>
+            <span>{modelProgressText}</span>
+            <span>{modelProgress}%</span>
           </div>
         </div>
       {/if}
@@ -392,13 +485,13 @@
     <button
       type="button"
       onclick={onComplete}
-      disabled={selectedInpaintMethod === "quality" && (!lamaDownloaded || lamaDownloading || lamaPaused)}
+      disabled={selectedInpaintMethod === "quality" && (!modelDownloaded || modelDownloading || modelPaused)}
       class="btn-primary flex-1 text-xs !py-2.5 font-bold cursor-pointer disabled:bg-none disabled:bg-[var(--surface-panel-alt)] disabled:border-[var(--border-line)] disabled:text-[var(--text-dim)] disabled:opacity-60 disabled:shadow-none disabled:cursor-not-allowed"
     >
-      {#if lamaDownloading}
+      {#if modelDownloading}
         <LoaderCircle size={14} class="animate-spin" />
         Downloading...
-      {:else if lamaPaused}
+      {:else if modelPaused}
         <Pause size={14} />
         Paused
       {:else}

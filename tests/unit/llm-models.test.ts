@@ -1,6 +1,11 @@
 import { describe, it, expect } from "bun:test";
 import { ModelType, prebuiltAppConfig } from "@mlc-ai/web-llm";
-import { DefaultConfig, resolveLangGroup } from "../../src/lib/configs";
+import {
+  DefaultConfig,
+  LOCAL_VISION_ENABLED,
+  normalizeLlmModel,
+  resolveLangGroup,
+} from "../../src/lib/configs";
 import { llmAppConfig } from "../../src/lib/llm-engine";
 
 /**
@@ -36,31 +41,20 @@ describe("Local LLM model list ↔ installed WebLLM", () => {
     }
   });
 
-  // The Qwen3.5 family is vision-capable by product decision: the user
-  // confirmed the family accepts image crops, so LMT offers `vision: true`
-  // even where the installed WebLLM 0.2.86 records have no model_type for
-  // these entries (see configs.ts comments).
-  const VISION_BY_DESIGN = new Set([
-    "Qwen3.5-0.8B-q4f16_1-MLC",
-    "Qwen3.5-2B-q4f16_1-MLC",
-    "Qwen3.5-4B-q4f16_1-MLC",
-    "Qwen3.5-9B-q4f16_1-MLC",
-  ]);
-
   it("marks exactly the upstream VLM rows as vision-capable", () => {
     // The checkbox must follow upstream metadata, not a label guess: a VLM
     // offered without `vision` can never be opted into, and a text-only model
     // offered with it would be sent image parts WebLLM cannot read. The
-    // Qwen3.5 family is the documented by-design exception.
+    // installed Qwen3.5 records are text LLMs even though the family has
+    // multimodal variants upstream.
     for (const model of DefaultConfig.llmModels) {
       const rec = prebuilt.get(model.id)!;
-      const byDesign = VISION_BY_DESIGN.has(model.id);
       expect(
         model.vision === true,
-        `${model.id}: vision=${model.vision ?? false} (by-design=${byDesign}) but upstream model_type=${
+        `${model.id}: vision=${model.vision ?? false} but upstream model_type=${
           rec.model_type ?? ModelType.LLM
         }`,
-      ).toBe(rec.model_type === ModelType.VLM || byDesign);
+      ).toBe(rec.model_type === ModelType.VLM);
     }
   });
 
@@ -72,6 +66,15 @@ describe("Local LLM model list ↔ installed WebLLM", () => {
           prebuilt.get(model.id)?.model_type === ModelType.VLM,
       ),
     ).toBe(true);
+  });
+
+  it("normalizes a stored VLM id away while Local vision is disabled", () => {
+    expect(LOCAL_VISION_ENABLED).toBe(false);
+    const vlm = DefaultConfig.llmModels.find((m) => m.vision === true)!;
+    expect(normalizeLlmModel(vlm.id)).toBe(DefaultConfig.llmModels[0].id);
+    expect(normalizeLlmModel(DefaultConfig.llmModels[1].id)).toBe(
+      DefaultConfig.llmModels[1].id,
+    );
   });
 
   it("overrides applied by llmAppConfig keep every record addressable", () => {

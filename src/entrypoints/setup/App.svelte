@@ -40,10 +40,10 @@
   let useServerApiKey = $state(DefaultConfig.useServerApiKey);
   let serverApiKey = $state(DefaultConfig.serverApiKey);
   let selectedLlmModel = $state(DefaultConfig.llmModels[0].id);
-  let llmVision = $state(DefaultConfig.llmVision);
   let serverVision = $state(DefaultConfig.serverVision);
   let selectedOcrEngine = $state(DefaultConfig.ocrEngine);
   let selectedInpaintMethod = $state<"fast" | "quality">("fast");
+  let selectedInpaintModel = $state(DefaultConfig.inpaintModel);
 
   onMount(() => {
     const params = new URLSearchParams(window.location.search);
@@ -73,10 +73,8 @@
       { key: "sync:current-mode", value: selectedMode },
       { key: "sync:ocr-engine", value: selectedOcrEngine },
       { key: "sync:inpaint-method", value: selectedInpaintMethod },
+      { key: "sync:inpaint-model", value: selectedInpaintModel },
       { key: "sync:llm-model", value: selectedLlmModel },
-      // Local setting; harmless in other modes and written unconditionally so
-      // switching back to Local keeps the choice.
-      { key: "sync:llm-vision", value: llmVision },
       ...(selectedMode === "gemini" && geminiKey.trim()
         ? ([{ key: "local:gemini-key", value: geminiKey.trim() }] as any)
         : []),
@@ -211,24 +209,20 @@
             {:else if step === "llm"}
               <LlmStep
                 bind:selectedLlmModel
-                bind:llmVision
                 onBack={() => goTo("mode")}
                 onNext={() => goTo("ocr")}
               />
             {:else if step === "ocr"}
               <OcrStep
                 bind:selectedOcrEngine
-                vision={selectedMode === "webgpu"
-                  ? llmVision
-                  : selectedMode === "api"
-                    ? serverVision
-                    : false}
+                vision={selectedMode === "api" ? serverVision : false}
                 onBack={() => goTo(selectedMode === "api" ? "api" : "llm")}
                 onNext={() => goTo("inpaint")}
               />
             {:else if step === "inpaint"}
               <InpaintStep
                 bind:selectedInpaintMethod
+                bind:selectedInpaintModel
                 onBack={() => goTo("ocr")}
                 onComplete={finishSetup}
               />

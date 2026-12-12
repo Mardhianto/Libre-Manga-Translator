@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { DefaultConfig, modelSupportsVision } from "@/lib/configs";
+  import { DefaultConfig } from "@/lib/configs";
   import { openSetupTab, probeLlmsCached } from "@/lib/utils";
   import { checkWebGPUFeature } from "@/lib/hardware";
   import {
@@ -22,7 +22,6 @@
     currentMode = "webgpu",
     llmModel = $bindable(DefaultConfig.llmModels[0].id),
     llmTemperature = $bindable(DefaultConfig.llmTemperature),
-    llmVision = $bindable(DefaultConfig.llmVision),
     serverVision = $bindable(DefaultConfig.serverVision),
     serverHost = $bindable(DefaultConfig.serverHost),
     serverSchema = $bindable(DefaultConfig.serverSchema),
@@ -38,7 +37,6 @@
     currentMode?: string;
     llmModel: string;
     llmTemperature: number;
-    llmVision: boolean;
     serverVision: boolean;
     serverHost: string;
     serverSchema: string;
@@ -75,11 +73,6 @@
   let deletingLlmError = $state<string | null>(null);
   let showDeleteConfirm = $state(false);
   let llmProbing = $state(false);
-
-  // A model switch must not keep a setting that cannot work (LMT vision).
-  $effect(() => {
-    if (!modelSupportsVision(llmModel)) llmVision = false;
-  });
 
   // Intersect the stored list with real WebLLM weight presence.
   // The stored list is stale-prone (written once at setup download);
@@ -239,7 +232,10 @@
                 // Keep the current pick visible so the dropdown never shows
                 // "Select model" for a saved value the user cannot see.
                 m.id === llmModel ||
-                !(hasShaderF16 === false && m.requiresFeature === "shader-f16"),
+                // Local vision is hidden for now: only API mode offers image
+                // input, so a VLM row would advertise a mode that cannot run.
+                (m.vision !== true &&
+                  !(hasShaderF16 === false && m.requiresFeature === "shader-f16")),
             )
             .map((m) => {
               const lacksF16 = hasShaderF16 === false && m.requiresFeature === "shader-f16";
@@ -310,35 +306,6 @@
         <p class="text-[10px] text-rose-400 mt-1">{deletingLlmError}</p>
       {/if}
     </div>
-
-    <label class="flex items-start gap-2.5 cursor-pointer group select-none">
-      <div class="relative flex items-center shrink-0 mt-0.5">
-        <input
-          type="checkbox"
-          bind:checked={llmVision}
-          disabled={!modelSupportsVision(llmModel)}
-          class="peer sr-only"
-        />
-        <div
-          class="h-4 w-4 rounded-[4px] border border-[var(--border-line)] bg-[var(--bg-void)] peer-checked:bg-[var(--accent-amber)] peer-checked:border-[var(--accent-amber)] peer-disabled:opacity-40 transition-all flex items-center justify-center"
-        >
-          <Check
-            size={11}
-            class="text-[#05040b] scale-0 peer-checked:scale-100 transition-transform stroke-[3]"
-          />
-        </div>
-      </div>
-      <span
-        class="text-xs font-medium text-[var(--text-primary)] group-hover:text-[var(--accent-amber)] transition-colors"
-      >
-        Enable Vision Mode
-        <span class="block text-[10px] text-[var(--text-dim)] font-normal leading-snug mt-0.5">
-          {modelSupportsVision(llmModel)
-            ? "Skips OCR and the script gate. Crops are read by the in-browser model."
-            : "The selected model is text-only. Choose Other capable Model to enable this."}
-        </span>
-      </span>
-    </label>
 
     <div class="pt-2.5 border-t border-[var(--border-faint)]">
       <div class="flex justify-between items-center mb-1.5">

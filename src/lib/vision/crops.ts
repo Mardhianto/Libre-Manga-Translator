@@ -25,8 +25,14 @@ export interface CropBatch {
 
 /** API servers usually have a larger window; six crops keeps requests rare. */
 export const VISION_BATCH_API = 6;
-/** Phi-3.5-vision: 144 image tokens per crop inside a 4096-token window. */
-export const VISION_BATCH_LOCAL = 2;
+/**
+ * One crop per request for the local VLM. WebLLM expands a Phi-3.5-vision
+ * image into HD tiles (`cropH * 12 * (cropW * 12 + 1)` tokens), so a single
+ * 512 px crop already costs ~1.8-2.5k tokens. Two crops plus the prompt and
+ * series context exceeded the shipped 4096-token window (4424 tokens); one
+ * crop leaves room for the answer even when the 8k override is unavailable.
+ */
+export const VISION_BATCH_LOCAL = 1;
 
 /** Short edge floor, so a thin SFX box still has pixels to read. */
 const MIN_CROP_EDGE = 48;

@@ -4,6 +4,7 @@ import { checkArtifactUpdate, forceRefreshArtifact } from "@/lib/models/updates"
 import { checkAppVersionUpdate } from "@/lib/app-version";
 import { detectHardware, ensureOffscreen } from "./utils";
 import { DefaultConfig, SUPPORTED_LANG_GROUPS, normalizeDetectionModel, resolveLangGroup } from "@/lib/configs";
+import { inpaintModelSpec } from "@/lib/inpaint/models";
 import { UNKNOWN_DETECTION_MODEL_MESSAGE } from "@/lib/detections/main";
 import { testServerConnection } from "@/lib/server/main";
 import { createAsyncResponder, keepAliveWhile, withTimeout } from "./messaging";
@@ -604,7 +605,10 @@ export default defineBackground(() => {
               let category: "Detection" | "OCR" | "Inpaint" | "Script Gate" | "Other" = "Other";
               let name = url.split("/").pop() ?? url;
 
-              if (url.includes("lama-manga") || cacheName.includes("lama-manga")) {
+              if (url.includes("aot-inpainting") || url.endsWith("/aot.onnx")) {
+                category = "Inpaint";
+                name = "AOT-GAN Redraw Model (aot.onnx)";
+              } else if (url.includes("lama-manga") || cacheName.includes("lama-manga")) {
                 category = "Inpaint";
                 name = "LaMa Redraw Model (lama-manga-dynamic.onnx)";
               } else if (url.includes("comictextdetector")) {
@@ -907,7 +911,8 @@ export default defineBackground(() => {
           // Fallback: direct background download (CacheStorage accessible here)
           const { type, data } = prefetch;
           if (type === "inpaint") {
-            await downloadArtifactHF(DefaultConfig.lamaRepo, DefaultConfig.lamaModelPath, true);
+            const spec = inpaintModelSpec(data);
+            await downloadArtifactHF(spec.repo, spec.path, true);
           } else if (type === "ocr") {
             if (data === "manga-ocr") {
               await Promise.all([
@@ -1061,11 +1066,8 @@ export default defineBackground(() => {
 
       const runPrefetch = async () => {
         if (type === "inpaint") {
-          await downloadArtifactHF(
-            DefaultConfig.lamaRepo,
-            DefaultConfig.lamaModelPath,
-            true,
-          );
+          const spec = inpaintModelSpec(data);
+          await downloadArtifactHF(spec.repo, spec.path, true);
         } else if (type === "ocr") {
           if (data === "manga-ocr") {
             await Promise.all([

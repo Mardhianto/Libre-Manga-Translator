@@ -34,9 +34,9 @@ describe("buildFingerprint", () => {
   it("selects the local llm model in webgpu mode", () => {
     const fp = buildFingerprint({
       "sync:current-mode": "webgpu",
-      "sync:llm-model": "gemma-2b-it",
+      "sync:llm-model": "Qwen3.5-0.8B-q4f16_1-MLC",
     });
-    expect(fp.llmModel).toBe("gemma-2b-it");
+    expect(fp.llmModel).toBe("Qwen3.5-0.8B-q4f16_1-MLC");
   });
 
   it("treats Gemini as image-based without a setting", () => {
@@ -50,13 +50,15 @@ describe("buildFingerprint", () => {
     expect(buildFingerprint({ "sync:current-mode": "api" }).vision).toBe(false);
   });
 
-  it("reads the Local and API vision opt-ins from their own keys", () => {
+  it("ignores the hidden Local vision flag and reads the API opt-in", () => {
+    // Local vision is disabled for now: a stored true must not change the
+    // cache fingerprint or resurrect the crop pipeline.
     expect(
       buildFingerprint({
         "sync:current-mode": "webgpu",
         "sync:llm-vision": true,
       }).vision,
-    ).toBe(true);
+    ).toBe(false);
     expect(
       buildFingerprint({
         "sync:current-mode": "api",
@@ -70,6 +72,40 @@ describe("buildFingerprint", () => {
         "sync:llm-vision": true,
       }).vision,
     ).toBe(false);
+  });
+
+  it("defaults an unset inpaint selection to fast/lama", () => {
+    const fp = buildFingerprint({});
+    expect(fp.inpaintMethod).toBe("fast");
+    expect(fp.inpaintModel).toBe("lama");
+  });
+
+  it("fingerprints both the inpaint method and the Quality model", () => {
+    // The save side used to omit these two keys, so every Quality/AOT page was
+    // stored as fast/lama and failed the next reopen's fingerprint match.
+    const fastLama = buildFingerprint({
+      "sync:current-mode": "api",
+      "sync:inpaint-method": "fast",
+      "sync:inpaint-model": "lama",
+    });
+    const qualityAot = buildFingerprint({
+      "sync:current-mode": "api",
+      "sync:inpaint-method": "quality",
+      "sync:inpaint-model": "aot",
+    });
+    expect(fastLama.inpaintMethod).toBe("fast");
+    expect(fastLama.inpaintModel).toBe("lama");
+    expect(qualityAot.inpaintMethod).toBe("quality");
+    expect(qualityAot.inpaintModel).toBe("aot");
+    expect(qualityAot).not.toEqual(fastLama);
+    // Switching only the model (both Quality) is still a miss.
+    expect(
+      buildFingerprint({
+        "sync:current-mode": "api",
+        "sync:inpaint-method": "quality",
+        "sync:inpaint-model": "lama",
+      }),
+    ).not.toEqual(qualityAot);
   });
 });
 

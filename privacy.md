@@ -1,7 +1,7 @@
 # Privacy Policy
 
 **Effective Date:** September 16, 2026
-**Last Updated:** December 2, 2026
+**Last Updated:** December 12, 2026
 
 This Privacy Policy describes how Libre Manga Translator ("LMT," "the Extension," "we," "us," or "our") handles information when you install and use the LMT browser extension across supported platforms, including Chromium-based browsers (Chrome, Edge, Brave) and Mozilla Firefox. Please read it carefully before using the Extension.
 
@@ -36,12 +36,12 @@ All of the following processing occurs exclusively within your browser's sandbox
 - **Bubble detection:** A Comic Bubble Detector (RT-DETR) or Comic Text Detector ONNX model runs inside a dedicated sandboxed inference thread (offscreen document on Chrome; dedicated background inference frame on Firefox) via ONNX Runtime Web. No image data leaves this sandboxed context.
 - **Script verification:** A lightweight script-identification LSTM model (OSD, ~3.7 MB, Apache-2.0 licensed) runs on-device to verify detected regions contain the source language before translation. This gate model is downloaded from Hugging Face on first use and runs entirely locally.
 - **Text extraction (OCR):** On-device OCR engines process the content of each detected bounding box. Users can choose between multilingual PaddleOCR, lightweight Japanese fine-tune PP-OCRv6 Manga, Japanese specialist Manga-OCR, or Korean specialist Pororo OCR (~74 MB). All OCR inference runs 100% locally on CPU/WASM.
-- **Inpainting & Redraw:** Fast engine ladder (planar fill, bilateral denoise, Telea fast-marching) with automatic quality-gated escalation removes text from speech bubbles on-device before rendering translations. An optional Quality mode runs a local LaMa neural-redraw pass first per region, and an optional "Always Inpaint" setting guarantees text removal without leaving raw text behind. All inpainting and redraw math runs entirely locally.
+- **Inpainting & Redraw:** Fast engine ladder (planar fill, bilateral denoise, Telea fast-marching) with automatic quality-gated escalation removes text from speech bubbles on-device before rendering translations. Optional Quality mode runs a local neural-redraw pass first per region — LaMa (default, ~207 MB) or AOT-GAN (~22 MB, manga-tuned, opt-in per-model) — with automatic fallback into the Fast ladder for regions the model did not paint. Optional "Always Inpaint" setting guarantees text removal without leaving raw text behind. All inpainting and redraw math runs entirely locally.
 - **Multi-layer visual editing:** The interactive in-canvas editor allows layer switching (Raw Scan, Cleaned Scan, and Result Scan), drawing inpaint patches, and restoring original art. All patch manipulation and composite rendering happen completely in-memory on the client canvas.
 - **Translation inference:**
-  - **Chrome builds:** WebLLM loads a local language model (Gemma3-1B, Qwen3.5-2B, or Qwen3.5-4B) into memory and performs inference using your device's GPU via WebGPU. An optional vision-capable local model (Phi-3.5-vision or the Qwen3.5 family) can instead read cropped speech-bubble images on-device when you enable **Enable Vision Mode** and select it.
+  - **Chrome builds:** WebLLM loads a local language model (Llama-3.2-1B, Qwen3.5-0.8B, Gemma2-2B-JPN, Qwen3.5-2B, Hermes-3-3B, Qwen3.5-4B, Phi-4-mini, or Qwen3.5-9B) into memory and performs inference using your device's GPU via WebGPU. Local mode always uses OCR text; model vision input is currently API-only.
   - **Firefox builds:** wllama loads local GGUF models (such as Qwen3.5-4B or Tiny Aya Global) into memory and performs inference using WebAssembly / WebGPU on-device.
-  - In both browser environments, no prompt text, OCR text, image crops, or translation output is ever transmitted to any external endpoint. Local vision crops are decoded and consumed entirely in the offscreen document.
+  - In both browser environments, no prompt text, OCR text, or translation output is ever transmitted to any external endpoint.
 - **Result rendering:** Translated text is painted onto the inpainted page using a canvas overlay that exists only in your browser tab.
 - **Image intake:** Cross-origin or hotlink-protected page images may be re-fetched by the Extension's background worker (with the page URL as Referer, gated by an SSRF allowlist rejecting internal addresses) so they can be decoded for on-device inference. The fetched bytes stay in your browser; no image content is sent anywhere else.
 
@@ -52,7 +52,7 @@ The model weights are downloaded from [Hugging Face](https://huggingface.co) (or
 - **Bubble detection models** (RT-DETR-v2, Comic Text Detector)
 - **Script gate model** (OSD script-identification LSTM, ~3.7 MB, Apache-2.0)
 - **OCR models** (PaddleOCR language packs, PP-OCRv6 Manga, Manga-OCR, Pororo OCR)
-- **Inpainting models** (LaMa dynamic ONNX, opt-in Quality mode)
+- **Inpainting models** (LaMa dynamic ONNX or AOT-GAN, opt-in Quality mode)
 - **Translation models** (WebLLM MLC weights in Chrome builds; GGUF model weights via wllama in Firefox builds)
 
 These downloads involve only static model weight files and do not include any of your manga images or personal data. Hugging Face's own privacy policy governs those download requests.
@@ -121,7 +121,7 @@ You are solely responsible for configuring your server endpoint, managing any AP
 
 The Extension stores certain data locally in your browser using the `chrome.storage` API (or its Firefox equivalent). This data never leaves your device unless you explicitly use Gemini Mode or API Mode as described in Sections 3 and 4. Locally stored data includes:
 
-- **Extension settings:** Your selected operating mode (Local, Gemini, or API), model selections (detection, OCR engine, LLM), confidence thresholds, font selection, server configuration (API Mode), inpainting method preference (Fast/Quality), always-inpaint toggle, language-gate toggle, auto-translate and skip-refining toggles, and the two vision flags: **Enable Vision Mode** (Local: `sync:llm-vision`, whether a vision-capable Local model may read bubble crops) and **Enable Vision Mode** (API: `local:server-vision`, off by default). No telemetry or data-sharing toggle exists — there is nothing to opt out of.
+- **Extension settings:** Your selected operating mode (Local, Gemini, or API), model selections (detection, OCR engine, LLM), confidence thresholds, font selection, server configuration (API Mode), inpainting method preference (Fast/Quality), always-inpaint toggle, language-gate toggle, auto-translate and skip-refining toggles, and the API vision flag: **Enable Vision Mode** (`local:server-vision`, off by default). A legacy Local flag (`sync:llm-vision`) may remain stored but is ignored while Local vision is disabled. No telemetry or data-sharing toggle exists — there is nothing to opt out of.
 - **Your Gemini API key (Gemini Mode only):** Stored in local extension storage. Never transmitted to LMT's servers.
 - **Your LLM server API key (API Mode only):** Stored in local extension storage. Never transmitted to LMT's servers.
 
@@ -129,7 +129,7 @@ Both keys are stored unencrypted, which is how Manifest V3 extension storage wor
 - **Series context:** Any title, summary, and custom dictionary data you create in the popup Glossary or sidebar Render tab. Stored locally and, in Gemini Mode or API Mode, transmitted to Google's Gemini API or your configured LLM server as part of the translation prompt.
 - **Translation history:** The last five translation results per series, stored locally to provide context for subsequent page translations. This data remains on your device.
 - **Translation cache:** Translated page images are cached locally per series/chapter/page/image-hash to avoid re-translating the same page. This data remains on your device.
-- **Inpainted and cleaned scan cache:** Inpainted base images (`cleanedSrc`, via Fast ladder or Quality LaMa pass) are cached locally in memory and page storage to enable instant text redrawing, multi-layer canvas switching, and layer export. This data remains on your device.
+- **Inpainted and cleaned scan cache:** Inpainted base images (`cleanedSrc`, via Fast ladder or a Quality LaMa / AOT-GAN pass) are cached locally in memory and page storage to enable instant text redrawing, multi-layer canvas switching, and layer export. This data remains on your device.
 - **Debug logs:** The last 50 translation attempts (OCR transcripts, translations, timings, error messages — no image payloads) are kept in local extension storage for troubleshooting. They are never transmitted anywhere. Do not share exported logs publicly if they contain text from pages you consider private.
 - **Onboarding state:** A flag indicating whether you have completed the onboarding flow.
 
@@ -148,9 +148,9 @@ Model weight files are downloaded from Hugging Face's model hosting infrastructu
 - **Bubble detection:** RT-DETR-v2 (`ogkalu/comic-text-and-bubble-detector`, Apache-2.0) or Comic Text Detector (`comictextdetector.pt.onnx`, GPL-3.0)
 - **Script gate:** OSD LSTM (`ogkalu/image-script-identification`, Apache-2.0)
 - **OCR engines:** Multilingual PaddleOCR (`monkt/paddleocr-onnx`), PP-OCRv6 Manga (`fumetodev/PP-OCRv6_small_rec_manga_ONNX`), Manga-OCR (`mayocream/manga-ocr-onnx`), or Pororo OCR (`ogkalu/pororo`, Apache-2.0)
-- **Neural inpainting:** LaMa dynamic ONNX (`ogkalu/lama-manga-onnx-dynamic`, MIT, opt-in Quality mode)
+- **Neural inpainting:** LaMa dynamic ONNX (`ogkalu/lama-manga-onnx-dynamic`, MIT, opt-in Quality mode) or AOT-GAN (`ogkalu/aot-inpainting`, MIT, opt-in Quality model)
 - **On-device translation:**
-  - *Chrome builds:* WebLLM MLC weights (Gemma3 / Qwen3.5, Apache-2.0)
+  - *Chrome builds:* WebLLM MLC weights (Llama-3.2-1B / Qwen3.5-0.8B / Gemma2-2B-JPN / Qwen3.5-2B / Hermes-3-3B / Qwen3.5-4B / Phi-4-mini / Qwen3.5-9B, per-model licences)
   - *Firefox builds:* GGUF quantized models (e.g., `unsloth/Qwen3.5-4B-GGUF`, `CohereLabs/tiny-aya-global-GGUF`, Apache-2.0)
 
 The download requests contain no user content or manga images. Hugging Face may log standard server request metadata, such as IP address, per its own privacy policy.

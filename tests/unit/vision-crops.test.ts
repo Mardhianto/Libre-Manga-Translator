@@ -44,10 +44,12 @@ describe("batchCrops", () => {
   });
 
   it("pins the documented per-backend batch sizes", () => {
-    // Local Phi-3.5-vision has a 4096-token window; API servers can take more.
-    expect(VISION_BATCH_LOCAL).toBe(2);
+    // A local Phi-3.5-vision crop is ~1.8-2.5k tokens (WebLLM HD tiles), so
+    // two crops plus the prompt overflowed the 4096-token window. API servers
+    // have a larger window and can take six.
+    expect(VISION_BATCH_LOCAL).toBe(1);
     expect(VISION_BATCH_API).toBe(6);
-    expect(batchCrops(new Array(13).fill("x"), VISION_BATCH_LOCAL)).toHaveLength(7);
+    expect(batchCrops(new Array(13).fill("x"), VISION_BATCH_LOCAL)).toHaveLength(13);
     expect(batchCrops(new Array(13).fill("x"), VISION_BATCH_API)).toHaveLength(3);
   });
 });

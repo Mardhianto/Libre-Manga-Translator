@@ -25,6 +25,9 @@ import { renderFill } from "../src/lib/inpaint/fill";
 import { regionDeclines } from "../src/lib/inpaint/quality";
 import { AlphaRamp, planTiles, tileOrigins } from "../src/lib/inpaint/lama";
 import { normalizeInpaintMethod, planFastMethods } from "../src/lib/inpaint/ladder";
+import { normalizeInpaintModel } from "../src/lib/inpaint/types";
+import { planAotPatchSize, encodeAotInput, decodeAotOutput } from "../src/lib/inpaint/aot";
+import { inpaintModelSpec } from "../src/lib/inpaint/models";
 import { isModelWebGpuCapable } from "../src/lib/hardware";
 
 let failures = 0;
@@ -301,6 +304,10 @@ function fitCase(
     new URL("../src/lib/inpaint/lama.ts", import.meta.url),
     "utf8",
   );
+  const patchPlanSrc = readFileSync(
+    new URL("../src/lib/inpaint/patch-plan.ts", import.meta.url),
+    "utf8",
+  );
 
   check(
     "quality: per-region ms is never a page total divided by box count",
@@ -323,14 +330,14 @@ function fitCase(
   );
   check(
     "quality: fallback paints only the uncovered regions of the working page",
-    /paintFastRegions\(working, bboxes, lama\.uncovered/.test(qualitySrc),
+    /paintFastRegions\(working, bboxes, (lama|patch)\.uncovered/.test(qualitySrc),
   );
   {
-    const lamaAt = qualitySrc.indexOf("renderLamaPatches(");
+    const modelAt = qualitySrc.search(/renderLamaPatches\(|renderAotPatches\(/);
     const readAt = qualitySrc.indexOf("ctx.getImageData(0, 0, canvas.width, canvas.height)");
     check(
-      "quality: the fallback reads the canvas AFTER LaMa (painted patches survive)",
-      lamaAt >= 0 && readAt > lamaAt,
+      "quality: the fallback reads the canvas AFTER the model (painted patches survive)",
+      modelAt >= 0 && readAt > modelAt,
     );
   }
   check(
@@ -352,7 +359,7 @@ function fitCase(
   );
   check(
     "quality: painted-ness is derived from cluster records, not asserted",
-    /if \(r\.outcome === "painted"\)/.test(lamaSrc),
+    /if \(r\.outcome === "painted"\)/.test(lamaSrc) || /settleModelPatch/.test(patchPlanSrc),
   );
   check(
     "contract: the Fast path asserts one region record per box",
@@ -365,6 +372,184 @@ function fitCase(
   check(
     "contract: an unowned region throws instead of shifting bubbles",
     /has no owner/.test(ladderSrc),
+  );
+}
+
+// --- AOT-GAN model checks (types, registry, size planning, encoding) ---
+{
+  // Model normalization: AOT stays aot, unknown reads as lama (default)
+  check("model: aot stays aot", normalizeInpaintModel("aot") === "aot");
+  check("model: lama stays lama", normalizeInpaintModel("lama") === "lama");
+  check("model: missing reads as lama", normalizeInpaintModel(undefined) === "lama");
+  for (const unknown of [null, 42, "unknown", ""]) {
+    check(
+      `model: unknown ${JSON.stringify(unknown)} reads as lama`,
+      normalizeInpaintModel(unknown) === "lama",
+    );
+  }
+
+  // Model registry specs
+  const lamaSpec = inpaintModelSpec("lama");
+  const aotSpec = inpaintModelSpec("aot");
+  check("registry: lama spec has correct id", lamaSpec.id === "lama");
+  check("registry: aot spec has correct id", aotSpec.id === "aot");
+  check("registry: lama spec has download key", lamaSpec.downloadKey === "inpaint:lama");
+  check("registry: aot spec has download key", aotSpec.downloadKey === "inpaint:aot");
+  check("registry: lama size label is consistent", lamaSpec.sizeLabel === "~207 MB");
+  check("registry: aot size label is consistent", aotSpec.sizeLabel === "~22 MB");
+  check("registry: aot uses repo + filename (mirror-swappable)", aotSpec.repo === "ogkalu/aot-inpainting" && aotSpec.path === "aot.onnx");
+
+  // AOT size planning: floor 128, cap 1024, mod 8, 64px buckets
+  const tiny = planAotPatchSize(50, 30);
+  check("aot-size: tiny crop snaps to 128×128 floor", tiny.patchW === 128 && tiny.patchH === 128);
+  check("aot-size: tiny crop model size is also 128×128", tiny.modelW === 128 && tiny.modelH === 128);
+  check("aot-size: tiny crop scale is 1.0", tiny.scale === 1.0);
+
+  const mid = planAotPatchSize(300, 200);
+  check("aot-size: mid crop snaps to 64px buckets with 128px floor", mid.patchW === 320 && mid.patchH === 256);
+  check("aot-size: mid crop model matches patch (under 1024)", mid.modelW === 320 && mid.modelH === 256);
+  check("aot-size: mid crop scale is 1.0", mid.scale === 1.0);
+
+  const large = planAotPatchSize(1500, 800);
+  check("aot-size: large crop snaps to 64px buckets", large.patchW === 1536 && large.patchH === 832);
+  check("aot-size: large crop model capped at 1024 on longer axis", large.modelW === 1024 && large.modelH <= 1024);
+  check("aot-size: large crop model dimensions are mod 8", large.modelW % 8 === 0 && large.modelH % 8 === 0);
+  check("aot-size: large crop scale < 1.0 (downscaled)", large.scale < 1.0);
+
+  // AOT encoding: normalize to [-1,1], holes zeroed after normalization, mask binarized
+  const w = 4, h = 4;
+  const testRgba = new Uint8ClampedArray(w * h * 4);
+  const testHoles = new Uint8Array(w * h);
+  // Pixel 0: mid-gray (127.5) unmasked → should be 0.0 in normalized space
+  testRgba[0] = 127; testRgba[1] = 127; testRgba[2] = 127; testRgba[3] = 255;
+  testHoles[0] = 0;
+  // Pixel 1: bright (255) masked → should be 0.0 (hole zeroed), not 1.0
+  testRgba[4] = 255; testRgba[5] = 255; testRgba[6] = 255; testRgba[7] = 255;
+  testHoles[1] = 1;
+  // Pixel 2: black (0) unmasked → should be -1.0
+  testRgba[8] = 0; testRgba[9] = 0; testRgba[10] = 0; testRgba[11] = 255;
+  testHoles[2] = 0;
+
+  const { image, mask } = encodeAotInput(testRgba, testHoles, w, h);
+  check("aot-encode: mid-gray → 0.0", Math.abs(image[0]) < 0.01);
+  check("aot-encode: hole is zeroed (not normalized bright)", Math.abs(image[1]) < 0.01);
+  check("aot-encode: black → -1.0", Math.abs(image[2] - (-1.0)) < 0.01);
+  check("aot-encode: mask binarizes to 0 or 1", mask[0] === 0 && mask[1] === 1);
+
+  // AOT decoding: (v + 1) * 127.5, clipped to [0,255]
+  const testOut = new Float32Array(w * h * 3);
+  testOut[0] = 0;   // mid-gray → 128
+  testOut[1] = -1;  // black → 0
+  testOut[2] = 1;   // white → 255
+  testOut[3] = 2;   // over-bright → clipped 255
+  const decoded = decodeAotOutput(testOut, w, h);
+  check("aot-decode: 0 → 128", decoded[0] === 128);
+  check("aot-decode: -1 → 0", decoded[4] === 0);
+  check("aot-decode: 1 → 255", decoded[8] === 255);
+  check("aot-decode: over-bright clipped to 255", decoded[12] === 255);
+
+  // Round-trip: encode mid-gray, decode, should recover ~127
+  const rtRgba = new Uint8ClampedArray(4);
+  rtRgba[0] = 127; rtRgba[1] = 127; rtRgba[2] = 127; rtRgba[3] = 255;
+  const rtHoles = new Uint8Array(1);
+  const { image: rtImg } = encodeAotInput(rtRgba, rtHoles, 1, 1);
+  const rtOut = new Float32Array(3);
+  rtOut[0] = rtImg[0]; rtOut[1] = rtImg[1]; rtOut[2] = rtImg[2];
+  const rtDecoded = decodeAotOutput(rtOut, 1, 1);
+  check("aot-roundtrip: mid-gray recovers within ±2", Math.abs(rtDecoded[0] - 127) <= 2);
+}
+
+// --- AOT structural guards (model-agnostic ladder, AOT wrapper contract) ---
+{
+  const { readFileSync } = await import("node:fs");
+  const ladderSrc = readFileSync(
+    new URL("../src/lib/inpaint/ladder.ts", import.meta.url),
+    "utf8",
+  );
+  const aotSrc = readFileSync(
+    new URL("../src/lib/inpaint/aot.ts", import.meta.url),
+    "utf8",
+  );
+
+  // Model-agnostic ladder: dispatch by model, no hardcoded LaMa-only paths
+  check(
+    "ladder: Quality dispatch accepts model parameter",
+    /options\?\.model/.test(ladderSrc) || /model\s*=\s*normalizeInpaintModel/.test(ladderSrc),
+  );
+  check(
+    "ladder: region results include model field",
+    /model\?:\s*InpaintModel/.test(ladderSrc),
+  );
+  check(
+    "ladder: modelError not lamaError",
+    /modelError\?:/.test(ladderSrc) && !/lamaError\?:/.test(ladderSrc),
+  );
+  check(
+    "ladder: modelStage not lamaStage",
+    /modelStage\?:/.test(ladderSrc) && !/lamaStage\?:/.test(ladderSrc),
+  );
+  check(
+    "ladder: calls renderAotPatches for aot model",
+    /renderAotPatches/.test(ladderSrc),
+  );
+  check(
+    "ladder: releases inactive model before loading new one",
+    /releaseAot|releaseLama/.test(ladderSrc),
+  );
+
+  // AOT wrapper contract: NCHW, [-1,1] normalization, hole zeroing, mod 8, WebGPU fallback
+  check(
+    "aot: uses NCHW tensor layout (1, C, H, W)",
+    /new ort\.Tensor\("float32", image, \[\s*1,\s*3,/.test(aotSrc),
+  );
+  check(
+    "aot: normalizes to [-1,1] range",
+    /127\.5\s*-\s*1/.test(aotSrc),
+  );
+  check(
+    "aot: denormalizes with (out + 1) * 127.5",
+    /\(.*\+\s*1\)\s*\*\s*127\.5/.test(aotSrc),
+  );
+  check(
+    "aot: zeroes holes after normalization (not before)",
+    /image\[.*\]\s*=\s*\(.*\)\s*\*\s*open/.test(aotSrc) || /if \(m\) continue/.test(aotSrc),
+  );
+  check(
+    "aot: enforces minimum model dimension 128",
+    /AOT_MIN_MODEL_DIM\s*=\s*128/.test(aotSrc),
+  );
+  check(
+    "aot: enforces maximum model dimension 1024",
+    /AOT_MAX_MODEL_DIM\s*=\s*1024/.test(aotSrc),
+  );
+  check(
+    "aot: enforces mod 8 padding",
+    /AOT_PAD_MOD\s*=\s*8/.test(aotSrc),
+  );
+  check(
+    "aot: clamps model dimensions to mod 8",
+    /Math\.round\(.*\s*\/\s*.*AOT_PAD_MOD.*\)\s*\*\s*.*AOT_PAD_MOD/.test(aotSrc),
+  );
+  check(
+    "aot: attempts WebGPU→WASM fallback on run() failure",
+    /fallbackAotToWasm/.test(aotSrc) && /catch \(runErr\)/.test(aotSrc),
+  );
+  check(
+    "aot: composites only masked pixels",
+    /if \(.*mask.*data\[p\].*< 127\) continue/.test(aotSrc) || /localMask\.data\[p\] < 127/.test(aotSrc),
+  );
+  check(
+    "aot: records size-skipped clusters, not silent continue",
+    /outcome:\s*"skipped-size"/.test(aotSrc) &&
+      !/if \(pw < .*\|\| ph < .*\) continue;/.test(aotSrc),
+  );
+  check(
+    "aot: derives painted-ness from cluster records via settleModelPatch",
+    /settleModelPatch\("aot",/.test(aotSrc),
+  );
+  check(
+    "aot: releases session on GPU state change (hardware toggle retry)",
+    /sessionWasmFallback\s*=\s*false/.test(aotSrc),
   );
 }
 

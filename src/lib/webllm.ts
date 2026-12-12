@@ -1,5 +1,5 @@
 import type { MLCEngine } from "@mlc-ai/web-llm";
-import { DefaultConfig, normalizeLlmModel } from "./configs";
+import { DefaultConfig, LOCAL_VISION_ENABLED, normalizeLlmModel } from "./configs";
 import { createLlmEngine } from "./llm-engine";
 import {
   buildSiteRulePrompts,
@@ -287,6 +287,12 @@ export async function translateLocalVision(
   detectedLabel?: string | null,
   signal?: AbortSignal,
 ): Promise<TranslateResult & { sourceTexts: string[] }> {
+  // Hard gate: Local vision is hidden for now. The offscreen branch already
+  // forces `llmVision` false, but a direct call must not be able to start a
+  // crop run from a stale setting or message.
+  if (!LOCAL_VISION_ENABLED) {
+    throw new Error("Local vision is disabled in this build.");
+  }
   // Registered around the whole page so a release requested mid-page waits for
   // every batch instead of unloading the engine between them (LMT-029).
   return withLocalLlmJob(() =>

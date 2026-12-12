@@ -65,6 +65,10 @@ interface PageCacheFingerprint {
   promptVersion: number;
   /** Whether the page was translated from image crops instead of OCR text. */
   vision: boolean;
+  /** Inpainting method when the page was cached; absent = legacy "fast". */
+  inpaintMethod?: "fast" | "quality";
+  /** Quality model when the page was cached; absent = legacy "lama". */
+  inpaintModel?: "lama" | "aot";
 }
 
 interface PageCache {
@@ -181,6 +185,8 @@ interface DebugEntry {
   serverSchema?: string;
   geminiModel?: string;
   inpaintMethod?: "fast" | "quality" | "fallback";
+  /** Quality path model; absent on Fast/fallback runs. */
+  inpaintModel?: "lama" | "aot";
   gate?: {
     mode: "off" | "cjk" | "other" | "auto";
     checked: number;
@@ -196,16 +202,17 @@ interface DebugEntry {
     fill: number;
     denoise: number;
     lama: number;
+    aot: number;
     telea: number;
     rectTelea: number;
     declined: number;
     skipped: number;
   };
   inpaintError?: string;
-  /** First real LaMa failure on the page. A size skip is a note, never this. */
-  inpaintLamaError?: string;
-  /** Quality runs only: what the LaMa stage did, counted in boxes. */
-  lamaStages?: {
+  /** First real model failure on the page. A size skip is a note, never this. */
+  inpaintModelError?: string;
+  /** Quality runs only: what the selected model stage did, counted in boxes. */
+  modelStages?: {
     painted: number;
     skippedSize: number;
     failed: number;

@@ -8,7 +8,7 @@
     CircleAlert,
     Square,
   } from "lucide-svelte";
-  import { DefaultConfig } from "@/lib/configs";
+  import { DefaultConfig, normalizeLlmModel } from "@/lib/configs";
   import { createLlmEngine } from "@/lib/llm-engine";
   import { checkWebGPUFeature } from "@/lib/hardware";
   import { MLCEngine, deleteModelAllInfoInCache } from "@mlc-ai/web-llm";
@@ -56,9 +56,9 @@
     const params = new URLSearchParams(window.location.search);
     const modelParam = params.get("model");
     if (modelParam) {
-      const found = DefaultConfig.llmModels.find((m) => m.id === modelParam);
-      if (found) selectedLlmModel = found.id;
-      else selectedLlmModel = modelParam;
+      // Local vision is hidden: a stale/deep link to a VLM falls back to the
+      // default text model instead of exposing its download row.
+      selectedLlmModel = normalizeLlmModel(modelParam);
     }
     
     // Check cache status
@@ -197,8 +197,11 @@
       </div>
     </div>
 
-    <div class="grid grid-cols-2 gap-2.5">
-      {#each DefaultConfig.llmModels as model}
+    <div
+      class="max-h-[min(48vh,420px)] overflow-y-auto overscroll-contain custom-scrollbar pr-1 -mr-1"
+    >
+      <div class="grid grid-cols-2 gap-2.5">
+        {#each DefaultConfig.llmModels.filter((m) => m.vision !== true) as model}
         {@const blocked = blockedByFeature(model.id)}
         {@const shownSize = model.weightMb >= 1024
           ? `~${(model.weightMb / 1024).toFixed(1)} GB`
@@ -238,7 +241,8 @@
             {shownSize} download{blocked ? " · GPU lacks shader-f16" : ""}
           </p>
         </button>
-      {/each}
+        {/each}
+      </div>
     </div>
 
     {#if llmCleaning}

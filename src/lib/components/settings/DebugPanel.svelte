@@ -341,18 +341,25 @@
               {#if log.inpaintMethod}
                 <div class="flex items-center gap-1">
                   <span class="text-zinc-500 uppercase">Inpaint:</span>
-                  <span>{log.inpaintMethod}</span>
+                  <span>
+                    {log.inpaintMethod}{#if log.inpaintModel}
+                      · {log.inpaintModel === "aot" ? "AOT-GAN" : "LaMa"}
+                    {/if}
+                  </span>
                 </div>
               {/if}
               {#if log.inpaintStats}
                 <div
                   class="col-span-2 text-[10px] font-mono text-zinc-500"
-                  title="fill · denoise · lama · telea · rect-telea · declined · skipped"
+                  title="fill · denoise · lama · aot · telea · rect-telea · declined · skipped"
                 >
                   {log.inpaintStats.fill} fill ·
                   {log.inpaintStats.denoise} denoise ·
-                  {#if (log.inpaintStats as any).lama}
-                    {(log.inpaintStats as any).lama} lama ·
+                  {#if log.inpaintStats.lama}
+                    {log.inpaintStats.lama} lama ·
+                  {/if}
+                  {#if log.inpaintStats.aot}
+                    {log.inpaintStats.aot} aot ·
                   {/if}
                   {log.inpaintStats.telea} telea ·
                   {log.inpaintStats.rectTelea} rect
@@ -369,24 +376,24 @@
                   Inpaint err: {log.inpaintError}
                 </div>
               {/if}
-              {#if log.inpaintLamaError}
-                <div class="col-span-2 text-[10px] font-mono text-red-400 truncate" title="{log.inpaintLamaError}">
-                  LaMa err: {log.inpaintLamaError}
+              {#if log.inpaintModelError}
+                <div class="col-span-2 text-[10px] font-mono text-red-400 truncate" title="{log.inpaintModelError}">
+                  {log.inpaintModel === "aot" ? "AOT-GAN" : "LaMa"} err: {log.inpaintModelError}
                 </div>
               {/if}
-              {#if log.lamaStages}
+              {#if log.modelStages}
                 <div
                   class="col-span-2 text-[10px] font-mono text-zinc-500"
-                  title="LaMa stage, counted in boxes: painted by the model · too small for the model · model failed · not attempted (session not ready, or never reached after a failure). Every box not painted by the model went to the Fast ladder."
+                  title="Model stage, counted in boxes: painted by the model · too small for the model · model failed · not attempted (session not ready, or never reached after a failure). Every box not painted by the model went to the Fast ladder."
                 >
-                  LaMa: {log.lamaStages.painted} painted ·
-                  {log.lamaStages.skippedSize} too small ·
-                  <span class:text-red-400={log.lamaStages.failed > 0}>
-                    {log.lamaStages.failed} failed
+                  {log.inpaintModel === "aot" ? "AOT-GAN" : "LaMa"}: {log.modelStages.painted} painted ·
+                  {log.modelStages.skippedSize} too small ·
+                  <span class:text-red-400={log.modelStages.failed > 0}>
+                    {log.modelStages.failed} failed
                   </span>
                   ·
-                  <span class:text-red-400={log.lamaStages.notAttempted > 0}>
-                    {log.lamaStages.notAttempted} not attempted
+                  <span class:text-red-400={log.modelStages.notAttempted > 0}>
+                    {log.modelStages.notAttempted} not attempted
                   </span>
                 </div>
               {/if}

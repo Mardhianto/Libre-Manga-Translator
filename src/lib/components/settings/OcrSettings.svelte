@@ -21,6 +21,7 @@
     ocrEngine = $bindable(DefaultConfig.ocrEngine),
     sourceLang = DefaultConfig.sourceLang,
     vision = false,
+    mode = "webgpu",
   }: {
     ocrMinConfidence: number;
     scriptGate: boolean;
@@ -28,6 +29,8 @@
     sourceLang?: string;
     /** True when the active backend reads image crops instead of OCR text. */
     vision?: boolean;
+    /** Active backend, so the help text never mentions another mode's flow. */
+    mode?: string;
   } = $props();
 
   const ENGINES = [
@@ -246,8 +249,13 @@
       <div class="flex gap-1.5 p-2 bg-[var(--bg-void)] border border-[var(--border-line)] rounded-lg text-[var(--text-muted)] text-[11px] leading-snug">
         <Info size={12} class="shrink-0 mt-0.5 text-[var(--accent-amber)]" />
         <p>
-          <strong class="font-medium text-[var(--text-primary)]">Local &amp; API Mode:</strong> OCR runs unless "Enable Vision Mode" is enabled.
-          <strong class="font-medium text-[var(--text-primary)]">Gemini:</strong> always reads the page image; no OCR, no gate.
+          {#if mode === "api"}
+            <strong class="font-medium text-[var(--text-primary)]">API Mode:</strong> OCR runs unless "Enable Vision Mode" is enabled.
+          {:else if mode === "gemini"}
+            <strong class="font-medium text-[var(--text-primary)]">Gemini:</strong> always reads the page image; no OCR, no gate.
+          {:else}
+            <strong class="font-medium text-[var(--text-primary)]">Local Mode:</strong> OCR runs on every bubble.
+          {/if}
         </p>
       </div>
     </div>

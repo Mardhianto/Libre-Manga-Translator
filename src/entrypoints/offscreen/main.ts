@@ -19,12 +19,15 @@ import { releaseLocalLlmIdle, applyMode } from "@/lib/webllm";
 import { cropBoxesToDataUrls } from "@/lib/vision/crops";
 import { ensureGpuState, gpuEnabledFor, refreshGpuState } from "@/lib/gpu-runtime";
 import { inpaintImageAuto, inpaintImageQuality } from "@/lib/inpaint/ladder";
+import { inpaintModelSpec } from "@/lib/inpaint/models";
+import { normalizeInpaintModel } from "@/lib/inpaint/types";
 import { getCachedSegmentation } from "@/lib/detections/segmentation";
 import { checkWebGPUHighPerf, ensureWasmPaths } from "@/lib/hardware";
 import { releaseGate } from "@/lib/gate/osd";
 import { releaseLama } from "@/lib/inpaint/lama";
+import { releaseAot } from "@/lib/inpaint/aot";
 import { downloadArtifactHF, isArtifactCached, yieldToMain } from "@/lib/utils";
-import { DefaultConfig, SUPPORTED_LANG_GROUPS, modelSupportsVision, normalizeDetectionModel, resolveLangGroup } from "@/lib/configs";
+import { DefaultConfig, LOCAL_VISION_ENABLED, SUPPORTED_LANG_GROUPS, modelSupportsVision, normalizeDetectionModel, resolveLangGroup } from "@/lib/configs";
 import { env } from "@/lib/env";
 
 async function detectBackend(): Promise<"webgpu" | "wasm"> {
@@ -216,12 +219,15 @@ browser.runtime.onMessage.addListener((msg, _, sendResponse) => {
     };
 
     /**
-     * Resolve vision at the point of use: a stale Local flag must not survive a
-     * model switch, and Gemini is image-based on its own branch.
+     * Resolve vision at the point of use: Local vision is disabled for now,
+     * a stale Local flag must not survive a model switch, and Gemini is
+     * image-based on its own branch.
      */
     const visionEnabled =
       currentMode === "webgpu"
-        ? Boolean(llmVision) && modelSupportsVision(llmModel)
+        ? LOCAL_VISION_ENABLED &&
+          Boolean(llmVision) &&
+          modelSupportsVision(llmModel)
         : currentMode === "api"
           ? Boolean(serverVision)
           : false;
@@ -411,10 +417,12 @@ browser.runtime.onMessage.addListener((msg, _, sendResponse) => {
       return true;
     }
 
-    // Safety net for a stale setting: the UI clears `llmVision` on a model
-    // switch, but a stored true must fail visibly instead of silently running
+    // Safety net for a stale setting: the UI no longer exposes Local vision,
+    // and the flag above disables it, but the guard stays for a future
+    // re-enable so a stored true fails visibly instead of silently running
     // the OCR path the user asked to skip.
     if (
+      LOCAL_VISION_ENABLED &&
       currentMode === "webgpu" &&
       llmVision &&
       bboxes.length > 0 &&
@@ -621,32 +629,31 @@ browser.runtime.onMessage.addListener((msg, _, sendResponse) => {
 
   if (msg.type === "OFFSCREEN_INPAINT_IMAGE") {
     const { src, bboxes, method, alwaysInpaint } = msg.data;
+    const model = normalizeInpaintModel(msg.data.model);
     const segmentation = getCachedSegmentation(src);
 
-    // "quality": standalone LaMa-first pass with Fast fallback per region.
+    // "quality": standalone neural pass with Fast fallback per region.
     // Anything else normalizes to the Fast ladder (no model rung).
     (async () => {
-      // LaMa is the only model on the Quality path; its GPU toggle is read
-      // inside `ensureLama()`, but the persisted state must be loaded before
-      // that call can resolve it (LMT-028).
+      // The GPU toggle is read inside the model wrapper, but the persisted
+      // state must be loaded before that call can resolve it (LMT-028).
       await Promise.all([yieldToMain(), ensureGpuState()]);
       if (method === "quality") {
-        // Pre-validate weights BEFORE touching LaMa: a missing/incomplete
-        // download must not trigger a silent ~207 MB re-fetch at translate
-        // time, and must never surface as an error — run the Fast ladder
-        // (Telea rung included) and switch the stored option back to fast.
-        let lamaCached = false;
+        // Pre-validate weights BEFORE touching the model: a missing/incomplete
+        // download must not trigger a silent re-fetch at translate time, and
+        // must never surface as an error — run the Fast ladder (Telea rung
+        // included) and switch the stored method back to fast. The user's
+        // model choice is preserved so re-enabling Quality keeps it.
+        const spec = inpaintModelSpec(model);
+        let modelCached = false;
         try {
-          lamaCached = await isArtifactCached(
-            DefaultConfig.lamaRepo,
-            DefaultConfig.lamaModelPath,
-          );
+          modelCached = await isArtifactCached(spec.repo, spec.path);
         } catch {
-          lamaCached = false;
+          modelCached = false;
         }
-        if (!lamaCached) {
+        if (!modelCached) {
           console.warn(
-            "[inpaint] LaMa weights not cached — quality requested without a complete download; running Fast ladder and switching option back to fast.",
+            `[inpaint] ${spec.label} weights not cached — quality requested without a complete download; running Fast ladder and switching option back to fast.`,
           );
           try {
             await storage.setItem("sync:inpaint-method", "fast");
@@ -655,7 +662,11 @@ browser.runtime.onMessage.addListener((msg, _, sendResponse) => {
         }
       }
       return method === "quality"
-        ? inpaintImageQuality(src, bboxes, { segmentation, alwaysInpaint })
+        ? inpaintImageQuality(src, bboxes, {
+            segmentation,
+            alwaysInpaint,
+            model,
+          })
         : inpaintImageAuto(src, bboxes, { segmentation, alwaysInpaint });
     })()
       .then(sendResponse)
@@ -695,6 +706,7 @@ browser.runtime.onMessage.addListener((msg, _, sendResponse) => {
         releaseOcrEngines(),
         releaseGate(),
         releaseLama(),
+        releaseAot(),
       ]);
       const llmStillOn = gpuEnabledFor("llm");
       if (before && !llmStillOn) await releaseLocalLlmIdle();
@@ -721,7 +733,8 @@ browser.runtime.onMessage.addListener((msg, _, sendResponse) => {
     const task = (async () => {
       ensureWasmPaths();
       if (type === "inpaint") {
-        await downloadArtifactHF(DefaultConfig.lamaRepo, DefaultConfig.lamaModelPath, true);
+        const spec = inpaintModelSpec(data);
+        await downloadArtifactHF(spec.repo, spec.path, true);
       } else if (type === "ocr") {
         if (data === "manga-ocr") {
           await Promise.all([

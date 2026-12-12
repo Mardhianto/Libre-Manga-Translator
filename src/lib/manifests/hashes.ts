@@ -16,6 +16,8 @@ export const KNOWN_MODEL_SHA256: Record<string, string> = {
   "comictextdetector.pt.onnx": "1a86ace74961413cbd650002e7bb4dcec4980ffa21b2f19b86933372071d718f",
   // Inpaint (ogkalu/lama-manga-onnx-dynamic)
   "lama-manga-dynamic.onnx": "de31ffa5ba26916b8ea35319f6c12151ff9654d4261bccf0583a69bb095315f9",
+  // Inpaint AOT-GAN (ogkalu/aot-inpainting, MIT)
+  "aot.onnx": "ffd39ed8e2a275869d3b49180d030f0d8b8b9c2c20ed0e099ecd207201f0eada",
   // Inpaint legacy static (mayocream/lama-manga-onnx)
   "lama-manga.onnx": "4512adab295ee5a5e02ccd1bdf8d45dccbac88309d9cff1532ffd5de876f02a4",
   // OCR Japanese PP-OCRv6 (fumetodev/PP-OCRv6_small_rec_manga_ONNX)
