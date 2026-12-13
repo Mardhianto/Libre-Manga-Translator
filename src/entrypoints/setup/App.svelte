@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { fly } from "svelte/transition";
-  import { DefaultConfig, defaultLlmModelId } from "@/lib/configs";
+  import { DefaultConfig, defaultLlmModelId, localVisionAvailable } from "@/lib/configs";
 
   import WelcomeStep from "./steps/WelcomeStep.svelte";
   import PrivacyStep from "./steps/PrivacyStep.svelte";
@@ -40,8 +40,11 @@
   let useServerApiKey = $state(DefaultConfig.useServerApiKey);
   let serverApiKey = $state(DefaultConfig.serverApiKey);
   let selectedLlmModel = $state(defaultLlmModelId());
+  let llmVision = $state(DefaultConfig.llmVision);
+  let serverVision = $state(DefaultConfig.serverVision);
   let selectedOcrEngine = $state(DefaultConfig.ocrEngine);
   let selectedInpaintMethod = $state<"fast" | "quality">("fast");
+  let selectedInpaintModel = $state(DefaultConfig.inpaintModel);
 
   onMount(() => {
     const params = new URLSearchParams(window.location.search);
@@ -71,7 +74,12 @@
       { key: "sync:current-mode", value: selectedMode },
       { key: "sync:ocr-engine", value: selectedOcrEngine },
       { key: "sync:inpaint-method", value: selectedInpaintMethod },
+      { key: "sync:inpaint-model", value: selectedInpaintModel },
       { key: "sync:llm-model", value: selectedLlmModel },
+      {
+        key: "sync:llm-vision",
+        value: llmVision && localVisionAvailable(selectedLlmModel),
+      },
       ...(selectedMode === "gemini" && geminiKey.trim()
         ? ([{ key: "local:gemini-key", value: geminiKey.trim() }] as any)
         : []),
@@ -81,6 +89,7 @@
             { key: "local:server-schema", value: serverSchema },
             { key: "local:server-model", value: serverModel.trim() },
             { key: "local:server-num-ctx", value: serverNumCtx },
+            { key: "local:server-vision", value: serverVision },
             {
               key: "local:server-disable-thinking",
               value: serverDisableThinking,
@@ -196,6 +205,7 @@
                 bind:serverModel
                 bind:serverNumCtx
                 bind:serverDisableThinking
+                bind:serverVision
                 bind:useServerApiKey
                 bind:serverApiKey
                 onBack={() => goTo("mode")}
@@ -204,18 +214,25 @@
             {:else if step === "llm"}
               <LlmStep
                 bind:selectedLlmModel
+                bind:llmVision
                 onBack={() => goTo("mode")}
                 onNext={() => goTo("ocr")}
               />
             {:else if step === "ocr"}
               <OcrStep
                 bind:selectedOcrEngine
+                vision={selectedMode === "api"
+                  ? serverVision
+                  : selectedMode === "webgpu"
+                    ? llmVision && localVisionAvailable(selectedLlmModel)
+                    : false}
                 onBack={() => goTo(selectedMode === "api" ? "api" : "llm")}
                 onNext={() => goTo("inpaint")}
               />
             {:else if step === "inpaint"}
               <InpaintStep
                 bind:selectedInpaintMethod
+                bind:selectedInpaintModel
                 onBack={() => goTo("ocr")}
                 onComplete={finishSetup}
               />

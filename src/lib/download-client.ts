@@ -1,5 +1,6 @@
 import { DefaultConfig } from "./configs";
 import { env } from "./env";
+import { inpaintModelSpec } from "./inpaint/models";
 
 /**
  * Thin client for the background-owned resumable download manager.
@@ -106,13 +107,22 @@ export function ocrDownloadJob(engineId: string): ManagedDownloadJob {
   };
 }
 
-/** Canonical LaMa job — single ~207 MB file. */
-export function lamaDownloadJob(): ManagedDownloadJob {
+/**
+ * Canonical inpaint job — the selected Quality model's single weight file.
+ * LaMa is a repo + filename; AOT is a repo + `aot.onnx`, both hash-pinned.
+ */
+export function inpaintDownloadJob(model: unknown): ManagedDownloadJob {
+  const spec = inpaintModelSpec(model);
   return {
-    key: "inpaint:lama",
-    files: [{ repo: DefaultConfig.lamaRepo, path: DefaultConfig.lamaModelPath, label: "LaMa weights" }],
+    key: spec.downloadKey,
+    files: [{ repo: spec.repo, path: spec.path, label: `${spec.label} weights` }],
   };
 }
+
+export const lamaDownloadJob = (): ManagedDownloadJob =>
+  inpaintDownloadJob("lama");
+
+export const aotDownloadJob = (): ManagedDownloadJob => inpaintDownloadJob("aot");
 
 async function send(type: string, data?: unknown): Promise<any> {
   return browser.runtime.sendMessage({ type, data });

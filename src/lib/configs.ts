@@ -1,5 +1,6 @@
 import type { ChatOptions } from "@mlc-ai/web-llm";
 import { env } from "./env";
+import type { InpaintModel } from "./inpaint/types";
 
 const ocrLangGroupMap: Record<string, string> = {
   // English
@@ -64,11 +65,21 @@ export interface LlmModelDef {
   engine?: LlmEngine;
   /** Build targets this model is offered on ("chrome" covers non-Firefox). */
   browsers?: string[];
+  /** True when the model accepts image input (`ModelType.VLM` upstream). */
+  vision?: boolean;
   /** wllama-only: HF repo + file served through the shared model cache. */
   repo?: string;
   file?: string;
   /** wllama-only: exact GGUF size, used by the storage manager. */
   bytes?: number;
+  /**
+   * wllama-only VLM: the multimodal projector GGUF loaded alongside the
+   * model. `mmprojRepo` defaults to `repo` when omitted.
+   */
+  mmprojRepo?: string;
+  mmprojFile?: string;
+  /** wllama-only VLM: exact mmproj size, used by the storage manager. */
+  mmprojBytes?: number;
 }
 
 /** @deprecated kept for imports written against the Chrome branch; use `LlmModelDef`. */
@@ -132,14 +143,18 @@ export const DefaultConfig = {
    * Context window requested per translate. Ollama's own default is 4096, and
    * `resolveNumCtx` still grows past this when a page plus its answer needs
    * more - a window smaller than the prompt is what silently truncates it.
+   * 8192 is the shipped floor so a normal page plus its series context does not
+   * start at the minimum window; users with small GPUs can lower it.
    */
-  serverNumCtx: 4096,
+  serverNumCtx: 8192,
   /** Ask the model to skip reasoning tokens; they are billed to the answer cap. */
   serverDisableThinking: false,
   /** Fallback answer budget when a caller does not size it per page. */
   serverMaxOutputTokens: 4096,
   serverMaxRetries: 1,
   serverRetryDelayMs: 2000,
+  /** API server model accepts image input (user-declared; no metadata). */
+  serverVision: false,
 
   /**
    * Gemini is a shared cloud endpoint that answers 503 "high demand" and 429
@@ -181,11 +196,15 @@ export const DefaultConfig = {
 
   // Inpainting method: "fast" (model-free ladder: fitted mask -> planar fill
   // -> denoise -> Telea, each rung decline-gated) | "quality" (standalone
-  // LaMa-first pass per region, falling back into Fast where LaMa declines)
+  // neural pass per region, falling back into Fast where the model declines).
+  // Quality runs one of two models: LaMa (default) or AOT-GAN.
   inpaintMethod: "fast",
+  inpaintModel: "lama" as InpaintModel,
   alwaysInpaint: false,
   lamaRepo: env.lamaInpaintModelRepo,
   lamaModelPath: "lama-manga-dynamic.onnx" as `${string}.onnx`,
+  aotModelRepo: env.aotInpaintModelRepo,
+  aotModelFile: "aot.onnx" as `${string}.onnx`,
 
   ocrEngine: "paddle", // "paddle" | "ppocrv6-manga" (JA-only) | "manga-ocr" (JA-only) | "pororo" (KO-only)
   ocrMinConfidence: 0.7,
@@ -207,6 +226,12 @@ export const DefaultConfig = {
   gateLabelsPath: "osd_labels.json",
 
   llmTemperature: 0.3,
+  /**
+   * Local WebLLM vision is hidden and disabled for now (2026-12-01). The key
+   * is preserved for a future re-enable; `LOCAL_VISION_ENABLED` overrides it
+   * everywhere, so a stored `true` cannot start a crop run.
+   */
+  llmVision: false,
   minTranslations: 5, // number of translations per series before resetting context
 
   geminiModels: [
@@ -304,6 +329,14 @@ export const DefaultConfig = {
       browsers: ["chrome"],
     },
     {
+      id: "Phi-3.5-vision-instruct-q4f16_1-MLC",
+      label: "Phi-3.5-vision",
+      desc: "Compact 3.8B model for text translation; image input is unavailable in Local mode.",
+      vram: "~4.5 GB",
+      weightMb: 2641,
+      vision: true,
+    },
+    {
       id: "Qwen3.5-9B-q4f16_1-MLC",
       label: "Qwen3.5-9B",
       desc: "Best quality — needs a GPU with 8 GB+ VRAM.",
@@ -318,14 +351,34 @@ export const DefaultConfig = {
     {
       id: "Qwen3.5-4B-Q3_K_M-GGUF",
       label: "Qwen3.5-4B",
-      desc: "Balanced — speed and quality for most manga.",
+      desc: "Balanced — speed and quality for most manga. Vision-capable with the optional projector.",
       vram: "~2.1 GB",
       weightMb: 2187,
       engine: "wllama",
       browsers: ["firefox"],
+      vision: true,
       repo: env.ggufModelRepo,
       file: "Qwen3.5-4B-Q3_K_M.gguf",
       bytes: 2293388448,
+      mmprojRepo: env.ggufModelRepo,
+      mmprojFile: "mmproj-F16.gguf",
+      mmprojBytes: 672423616,
+    },
+    {
+      id: "Qwen3-VL-2B-Instruct-Q4_K_M-GGUF",
+      label: "Qwen3-VL-2B",
+      desc: "Vision-first — compact VLM for reading page crops directly.",
+      vram: "~2.2 GB",
+      weightMb: 1056,
+      engine: "wllama",
+      browsers: ["firefox"],
+      vision: true,
+      repo: "unsloth/Qwen3-VL-2B-Instruct-GGUF",
+      file: "Qwen3-VL-2B-Instruct-Q4_K_M.gguf",
+      bytes: 1107410624,
+      mmprojRepo: "unsloth/Qwen3-VL-2B-Instruct-GGUF",
+      mmprojFile: "mmproj-F16.gguf",
+      mmprojBytes: 819395232,
     },
     {
       id: "tiny-aya-global-q4_k_m-GGUF",
@@ -355,12 +408,24 @@ export const DefaultConfig = {
   // Per-model ChatConfig overrides merged onto each model's downloaded
   // mlc-chat-config.json (via ModelRecord.overrides).
   //
+  // The prebuilt WebLLM records ship `context_window_size: 4096`. That is the
+  // window Phi-3.5-vision overflowed with two crops, and a 4k floor makes every
+  // model truncate a long page earlier than it needs to. Every model below has
+  // a native window of at least 8k (Qwen3.5 262k, Llama/Phi 131k), so this is
+  // a VRAM trade-off, not a capability one: the KV cache grows with the window.
   // Retained for Gemma 3 if re-enabled in the future:
   // gemma3-1b ships BOTH `context_window_size: 8192` and
   // `sliding_window_size: 512` as positive, and WebLLM rejects that
-  // (WindowSizeConfigurationError). Qwen3.5 and Llama records don't need this.
+  // (WindowSizeConfigurationError).
   llmModelOverrides: {
-    // "gemma3-1b-it-q4f16_1-MLC": { sliding_window_size: -1 },
+    "Qwen3.5-0.8B-q4f16_1-MLC": { context_window_size: 8192 },
+    "gemma-2-2b-jpn-it-q4f16_1-MLC": { context_window_size: 8192 },
+    "Qwen3.5-2B-q4f16_1-MLC": { context_window_size: 8192 },
+    "Hermes-3-Llama-3.2-3B-q4f16_1-MLC": { context_window_size: 8192 },
+    "Qwen3.5-4B-q4f16_1-MLC": { context_window_size: 8192 },
+    "Phi-4-mini-instruct-q4f16_1-MLC": { context_window_size: 8192 },
+    "Phi-3.5-vision-instruct-q4f16_1-MLC": { context_window_size: 8192 },
+    "Qwen3.5-9B-q4f16_1-MLC": { context_window_size: 8192 },
   } as Record<string, ChatOptions>,
   availableLanguages: [
     "Auto-Detect",
@@ -530,10 +595,59 @@ export function requireLlmModels(): LlmModelDef[] {
 }
 
 /**
+ * True when this build can run image input for the given model right now.
+ * WebLLM vision stays behind `LOCAL_VISION_ENABLED` (off); wllama vision is
+ * offered wherever the VLM row ships (the Firefox build) and needs the
+ * multimodal projector file declared on the row.
+ */
+export function localVisionAvailable(id: string | null | undefined): boolean {
+  const def = (DefaultConfig.llmModels as LlmModelDef[]).find(
+    (m) => m.id === id,
+  );
+  if (!def || def.vision !== true) return false;
+  if ((def.engine ?? "webllm") === "wllama") {
+    return (
+      currentBrowser() === "firefox" &&
+      !!def.repo &&
+      !!def.file &&
+      !!def.mmprojFile
+    );
+  }
+  return LOCAL_VISION_ENABLED;
+}
+
+/**
  * Normalize stored LLM model ids.
- * - Known active ids pass through untouched.
+ * - Known selectable ids pass through untouched.
  * - Falsy, unknown, or deprecated ids fall back to the default LLM model.
+ * - A VLM id is selectable only when this build can actually run its vision
+ *   path (wllama on Firefox, or WebLLM while `LOCAL_VISION_ENABLED` is on),
+ *   so a stored WebLLM VLM id from a pre-disable profile cannot masquerade
+ *   as an active vision model.
  */
 export function normalizeLlmModel(id: string | null | undefined): string {
-  return llmModelDef(id).id;
+  const selectable = requireLlmModels();
+  if (
+    id &&
+    selectable.some(
+      (m) => m.id === id && (m.vision !== true || localVisionAvailable(m.id)),
+    )
+  ) {
+    return id;
+  }
+  return selectable[0].id;
 }
+
+/** True only for the known models whose upstream `model_type` is a VLM. */
+export function modelSupportsVision(id: string | null | undefined): boolean {
+  return DefaultConfig.llmModels.some((m) => m.id === id && m.vision === true);
+}
+
+/**
+ * WebLLM local vision is hidden and disabled for now (2026-12-01). wllama
+ * vision is not governed by this flag: `localVisionAvailable()` enables it
+ * per engine. The implementation (`translateLocalVision()`, crop batching,
+ * merge) is kept intact so re-enabling WebLLM only means flipping this flag
+ * and restoring its checkbox; `sync:llm-vision` keeps its persisted value.
+ */
+export const LOCAL_VISION_ENABLED = false;

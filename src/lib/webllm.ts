@@ -1,7 +1,18 @@
 import type { MLCEngine } from "@mlc-ai/web-llm";
-import { DefaultConfig, defaultLlmModelId, normalizeLlmModel } from "./configs";
+import {
+  DefaultConfig,
+  LOCAL_VISION_ENABLED,
+  defaultLlmModelId,
+  normalizeLlmModel,
+} from "./configs";
 import { createLlmEngine } from "./llm-engine";
-import { buildSiteRulePrompts, buildTranslationPrompts } from "./prompts";
+import {
+  buildSiteRulePrompts,
+  buildTranslationPrompts,
+  buildVisionTranslationPrompts,
+} from "./prompts";
+import { batchCrops, VISION_BATCH_LOCAL } from "./vision/crops";
+import { mergeVisionResults, type VisionBatchResult } from "./vision/merge";
 import {
   attachDiagnostics,
   clipRawResponse,
@@ -271,6 +282,144 @@ async function correctUntranslatedLocal(
   }
 }
 
+function range(start: number, end: number): number[] {
+  const values: number[] = [];
+  for (let i = start; i < end; i++) values.push(i);
+  return values;
+}
+
+/**
+ * Translate a page from per-box crops with the local VLM. Mirrors the text
+ * path's one correction retry per request, but skips `correctUntranslated`:
+ * the model's own transcript is the echo-check source, and a partial page must
+ * fail rather than shift text into the wrong bubble.
+ */
+export async function translateLocalVision(
+  crops: string[],
+  targetLang: string,
+  sourceLang: string,
+  seriesContext?: SeriesContext,
+  model = DefaultConfig.llmModels[0].id,
+  temperature = DefaultConfig.llmTemperature,
+  detectedLabel?: string | null,
+  signal?: AbortSignal,
+): Promise<TranslateResult & { sourceTexts: string[] }> {
+  // Hard gate: Local vision is hidden for now. The offscreen branch already
+  // forces `llmVision` false, but a direct call must not be able to start a
+  // crop run from a stale setting or message.
+  if (!LOCAL_VISION_ENABLED) {
+    throw new Error("Local vision is disabled in this build.");
+  }
+  // Registered around the whole page so a release requested mid-page waits for
+  // every batch instead of unloading the engine between them (LMT-029).
+  return withLocalLlmJob(() =>
+    translateLocalVisionUncounted(
+      crops,
+      targetLang,
+      sourceLang,
+      seriesContext,
+      model,
+      temperature,
+      detectedLabel,
+      signal,
+    ),
+  );
+}
+
+async function translateLocalVisionUncounted(
+  crops: string[],
+  targetLang: string,
+  sourceLang: string,
+  seriesContext?: SeriesContext,
+  model = DefaultConfig.llmModels[0].id,
+  temperature = DefaultConfig.llmTemperature,
+  detectedLabel?: string | null,
+  signal?: AbortSignal,
+): Promise<TranslateResult & { sourceTexts: string[] }> {
+  signal?.throwIfAborted();
+  if (!crops.length) return { translations: [], sourceTexts: [] };
+
+  const resolvedModel = normalizeLlmModel(model);
+  const batches = batchCrops(crops, VISION_BATCH_LOCAL);
+  const batchResults: VisionBatchResult[] = [];
+
+  for (let i = 0; i < batches.length; i++) {
+    signal?.throwIfAborted();
+    const batch = batches[i];
+    const { systemPrompt, userPrompt, schema } =
+      buildVisionTranslationPrompts({
+        batchSize: batch.count,
+        boxIndexes: range(batch.start, batch.start + batch.count),
+        targetLang,
+        sourceLang,
+        seriesContext,
+        detectedLabel,
+        includeContext: i === 0,
+      });
+
+    const calls: LlmRunInfo[] = [];
+    let raw: any;
+    try {
+      const first = await runLLMModel(
+        systemPrompt,
+        userPrompt,
+        schema,
+        resolvedModel,
+        temperature,
+        signal,
+        batch.images,
+      );
+      calls.push(first.info);
+      raw = first.data;
+    } catch (error) {
+      throw attachDiagnostics(error, mergeRunInfo(calls));
+    }
+
+    let validated: ValidatedTranslation;
+    try {
+      validated = validateTranslationResult(raw, batch.count, {
+        // Deliberately omit `sourceTexts`: use the model's own transcript.
+        sourceLang,
+        targetLang,
+        run: mergeRunInfo(calls),
+      });
+    } catch (error) {
+      if (!isTranslationValidationError(error)) throw error;
+
+      console.warn(
+        `[webllm] vision batch ${i + 1}/${batches.length} failed (${error.code}): ${error.message} — requesting correction`,
+      );
+      try {
+        const corrected = await runLLMModel(
+          systemPrompt,
+          `${userPrompt}\n\nCORRECTION: ${error.message}\nReturn the full corrected JSON now.`,
+          schema,
+          resolvedModel,
+          temperature,
+          signal,
+          batch.images,
+        );
+        calls.push(corrected.info);
+        validated = validateTranslationResult(corrected.data, batch.count, {
+          sourceLang,
+          targetLang,
+          run: mergeRunInfo(calls),
+        });
+      } catch (retryError) {
+        throw attachDiagnostics(retryError, mergeRunInfo(calls));
+      }
+    }
+
+    batchResults.push({
+      ...validated,
+      start: batch.start,
+      count: batch.count,
+    });
+  }
+
+  return mergeVisionResults(batchResults, crops.length);
+}
+
 export async function makeSiteRuleLocal(
   title: string,
   path: string,
@@ -304,6 +453,7 @@ async function runLLMModel(
   model: string,
   temperature: number,
   signal?: AbortSignal,
+  images?: string[],
 ): Promise<{ data: any; info: LlmRunInfo; perf?: LlmPerf }> {
   if (signal?.aborted) throw abortError(signal);
 
@@ -334,11 +484,23 @@ async function runLLMModel(
     if (signal?.aborted) throw abortError(signal);
 
     const t0 = performance.now();
+    // WebLLM accepts OpenAI-style content parts. `image_url.detail` is not
+    // supported, so the part carries only the URL.
+    const userContent =
+      images && images.length > 0
+        ? [
+            { type: "text" as const, text: userPrompt },
+            ...images.map((url) => ({
+              type: "image_url" as const,
+              image_url: { url },
+            })),
+          ]
+        : userPrompt;
     const reply = await Promise.race([
       engine.chatCompletion({
         messages: [
           { role: "system", content: systemPrompt },
-          { role: "user", content: userPrompt },
+          { role: "user", content: userContent },
         ],
         temperature,
         response_format: {

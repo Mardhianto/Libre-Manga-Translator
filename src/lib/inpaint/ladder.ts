@@ -11,7 +11,21 @@ import { pageNoiseSigma, sobelMagnitude, strongEdgeFloor, toLuma } from "./noise
 import { fitMask, type Fitted, type Route } from "./fit";
 import { renderFill } from "./fill";
 import { renderDenoise } from "./denoise";
-import { renderLama, renderLamaPatches, getLastLamaError, type LamaClusterRecord, type LamaPatchResult } from "./lama";
+import {
+  renderLamaPatches,
+  releaseLama,
+} from "./lama";
+import {
+  renderAotPatches,
+  releaseAot,
+} from "./aot";
+import { inpaintModelSpec } from "./models";
+import {
+  normalizeInpaintMethod,
+  normalizeInpaintModel,
+  type InpaintModel,
+} from "./types";
+import type { ModelClusterRecord, ModelPatchResult } from "./patch-plan";
 import { regionDeclines } from "./quality";
 import {
   CROP_MARGIN,
@@ -21,6 +35,8 @@ import {
   MAX_MASKED_FRACTION,
 } from "./constants";
 
+export { normalizeInpaintMethod };
+
 /**
  * The engine ladder, per region: given a page and a fitted mask, produce the
  * pixels for one patch covering the mask's bounds, everything outside copied
@@ -29,35 +45,46 @@ import {
  * Two paths:
  * - Fast (`inpaintImageAuto`): rungs 0 planar fill, 1 denoise, 3 Telea
  *   fast-marching over the fitted mask. No model, no downloads. The default.
- * - Quality (`inpaintImageQuality`): one LaMa pass first, one patch per merged
- *   box cluster, masked by the box rects plus a 4px stroke (lama.ts) — not the
- *   fitted ink mask. A cluster the model skips (too small) or fails falls back
- *   into the Fast ladder, which continues on the canvas as LaMa left it.
+ * - Quality (`inpaintImageQuality`): one neural pass first (LaMa or AOT-GAN),
+ *   one patch per merged box cluster, masked by the box rects plus a 4px
+ *   stroke — not the fitted ink mask. A cluster the model skips (too small) or
+ *   fails falls back into the Fast ladder, which continues on the canvas as the
+ *   model left it.
  *
  * Every Fast attempt is scored by the ONE decline metric; a declined attempt
- * is rolled back and the region climbs. LaMa patches are not decline-scored:
+ * is rolled back and the region climbs. Model patches are not decline-scored:
  * a composited patch ships as painted.
  */
 
 export interface InpaintRegionResult {
   index: number;
-  method: "fill" | "denoise" | "lama" | "telea" | "rect-telea" | "declined" | "skipped";
-  route: Route | "rect";
+  method:
+    | "fill"
+    | "denoise"
+    | "lama"
+    | "aot"
+    | "telea"
+    | "rect-telea"
+    | "declined"
+    | "skipped";
+  route: Route | "rect" | "inpaint";
   deviation: number;
   thickness: number;
   /**
    * Measured wall time for the unit this region was painted in: a rung ladder
-   * for Fast regions, one LaMa cluster for Quality regions. A cluster can own
+   * for Fast regions, one model cluster for Quality regions. A cluster can own
    * several boxes, so `clusterBoxes` says how many share the number.
    */
   ms: number;
-  lamaError?: string | null;
-  /** Quality path only: the LaMa cluster that covered (or missed) this region. */
+  /** Quality path only: which neural model owned this region's pass. */
+  model?: InpaintModel;
+  modelError?: string | null;
+  /** Quality path only: the cluster that covered (or missed) this region. */
   cluster?: number;
-  /** Boxes sharing this region's LaMa cluster. */
+  /** Boxes sharing this region's model cluster. */
   clusterBoxes?: number;
   /** Quality path only: what the model stage did for this region. */
-  lamaStage?: "painted" | "skipped-size" | "failed" | "not-attempted";
+  modelStage?: "painted" | "skipped-size" | "failed" | "not-attempted";
 }
 
 export interface InpaintAutoResult {
@@ -68,6 +95,8 @@ export interface InpaintAutoResult {
 export interface InpaintAutoOptions {
   segmentation?: Uint8Array | null;
   alwaysInpaint?: boolean;
+  /** Quality only: which neural model to run. Defaults to LaMa. */
+  model?: InpaintModel;
 }
 
 interface PageRect {
@@ -102,13 +131,6 @@ type PreparedRegion =
       cropRgb: Uint8ClampedArray;
     };
 
-/**
- * Stored method values normalize forward: only "quality" selects the LaMa
- * path — every legacy value ("auto", "telea", old edge-blend "fast") is Fast.
- */
-export function normalizeInpaintMethod(value: unknown): "fast" | "quality" {
-  return value === "quality" ? "quality" : "fast";
-}
 
 /**
  * Fast attempt plan per route. LaMa is never a Fast rung —
@@ -290,27 +312,14 @@ function fastAttempts(
   return [teleaAttempt];
 }
 
-function lamaAttemptFor(page: ImageData, fitted: Fitted): Attempt {
-  return {
-    method: "lama",
-    mask: dilate(fitted.ink, ISOLATION_RADIUS),
-    render: async () => await renderLama(page, fitted),
-  };
-}
-
 async function runAttempts(
   page: ImageData,
-  index: number,
   attempts: Attempt[],
   noiseSigma: number,
   otherRects: PageRect[],
   skipDecline = false,
-): Promise<{
-  done: InpaintRegionResult["method"];
-  lamaError: string | null;
-}> {
+): Promise<InpaintRegionResult["method"]> {
   let done: InpaintRegionResult["method"] = "declined";
-  let lamaError: string | null = null;
   for (const attempt of attempts) {
     const ok = await runRung(
       page,
@@ -324,14 +333,8 @@ async function runAttempts(
       done = attempt.method;
       break;
     }
-    if (attempt.method === "lama") {
-      lamaError = getLastLamaError();
-      if (lamaError) {
-        console.warn(`LMT: LaMa declined region ${index}:`, lamaError);
-      }
-    }
   }
-  return { done, lamaError };
+  return done;
 }
 
 function fittedProvenance(
@@ -420,9 +423,8 @@ async function paintFastRegions(
     }
 
     const { fitted, cropRgb, otherRects, ms } = prep;
-    let { done, lamaError } = await runAttempts(
+    let done = await runAttempts(
       page,
-      i,
       fastAttempts(page, fitted, cropRgb, noiseSigma),
       noiseSigma,
       otherRects,
@@ -441,7 +443,6 @@ async function paintFastRegions(
       method: done,
       ...fittedProvenance(fitted),
       ms: ms(),
-      lamaError,
     });
   }
 
@@ -477,19 +478,24 @@ export async function inpaintImageAuto(
 }
 
 /** One region the model repainted. `ms` is the cluster's measured time. */
-function lamaRegionResult(index: number, rec: LamaClusterRecord): InpaintRegionResult {
+function modelRegionResult(
+  index: number,
+  rec: ModelClusterRecord,
+  model: InpaintModel,
+): InpaintRegionResult {
   return {
     index,
-    method: "lama",
+    method: model,
     route: "inpaint",
     // Not measured: the model rung has no ring fit behind it.
     deviation: 0,
     thickness: 0,
     ms: rec.ms,
-    lamaError: null,
+    model,
+    modelError: null,
     cluster: rec.cluster,
     clusterBoxes: rec.indices.length,
-    lamaStage: "painted",
+    modelStage: "painted",
   };
 }
 
@@ -512,43 +518,45 @@ function assertRegionCoverage(
 
 /**
  * Combine the two Quality stages into bbox-order records. A region counts as
- * LaMa-painted only when its cluster says so; every other region takes its
+ * model-painted only when its cluster says so; every other region takes its
  * Fast record and carries why the model missed it.
  */
 export function mergeQualityRegions(
-  lama: LamaPatchResult,
+  patch: ModelPatchResult,
   fast: InpaintRegionResult[],
   bboxCount: number,
 ): InpaintRegionResult[] {
-  const recByIndex = new Map<number, LamaClusterRecord>();
-  for (const c of lama.clusters) {
+  const recByIndex = new Map<number, ModelClusterRecord>();
+  for (const c of patch.clusters) {
     for (const i of c.indices) recByIndex.set(i, c);
   }
   const fastByIndex = new Map<number, InpaintRegionResult>();
   for (const f of fast) fastByIndex.set(f.index, f);
+  const spec = inpaintModelSpec(patch.model);
 
   const regions: InpaintRegionResult[] = [];
   for (let i = 0; i < bboxCount; i++) {
     const rec = recByIndex.get(i);
     if (rec && rec.outcome === "painted") {
-      regions.push(lamaRegionResult(i, rec));
+      regions.push(modelRegionResult(i, rec, patch.model));
       continue;
     }
     const f = fastByIndex.get(i);
     if (!f) {
       throw new Error(
-        `ladder[quality]: region ${i} has no owner (lama=${rec?.outcome ?? "not-attempted"})`,
+        `ladder[quality]: region ${i} has no owner (${patch.model}=${rec?.outcome ?? "not-attempted"})`,
       );
     }
-    const lamaStage = rec ? rec.outcome : "not-attempted";
+    const stage = rec ? rec.outcome : "not-attempted";
     regions.push({
       ...f,
-      lamaStage,
+      model: patch.model,
+      modelStage: stage,
       // Answers "why is this bubble still covered" with the real reason.
-      lamaError:
-        lamaStage === "skipped-size"
-          ? "patch below LaMa minimum size — left to the Fast ladder"
-          : f.lamaError ?? lama.error ?? null,
+      modelError:
+        stage === "skipped-size"
+          ? `patch below ${spec.label} minimum size — left to the Fast ladder`
+          : f.modelError ?? patch.error ?? null,
     });
   }
   assertRegionCoverage(regions, bboxCount, "quality");
@@ -556,11 +564,12 @@ export function mergeQualityRegions(
 }
 
 /**
- * Quality path: one LaMa pass (box-rect masks, one patch per merged cluster,
- * no decline scoring), then the Fast ladder for whatever the model did not
- * paint. The fallback reads the canvas once, AFTER LaMa: finished patches are
- * never thrown away, a half-clean page is not re-derived from the original
- * scan, and no page copy is held while the model runs.
+ * Quality path: one neural pass (box-rect masks, one patch per merged cluster,
+ * no decline scoring) with the selected model, then the Fast ladder for
+ * whatever the model did not paint. The fallback reads the canvas once, AFTER
+ * the model: finished patches are never thrown away, a half-clean page is not
+ * re-derived from the original scan, and no page copy is held while the model
+ * runs.
  */
 export async function inpaintImageQuality(
   imageSrc: string,
@@ -573,28 +582,43 @@ export async function inpaintImageQuality(
     return { url: canvas.toDataURL("image/png"), regions: [] };
   }
 
-  const lama = await renderLamaPatches(canvas, ctx, bboxes);
+  const model = normalizeInpaintModel(options?.model);
+  // Only one Quality model should hold weights at a time. Releasing the other
+  // session is cheap when it was never loaded.
+  if (model === "aot") {
+    await releaseLama();
+  } else {
+    await releaseAot();
+  }
 
-  if (lama.uncovered.length === 0) {
+  const patch =
+    model === "aot"
+      ? await renderAotPatches(canvas, ctx, bboxes)
+      : await renderLamaPatches(canvas, ctx, bboxes);
+
+  if (patch.uncovered.length === 0) {
     return {
       url: canvas.toDataURL("image/png"),
-      regions: mergeQualityRegions(lama, [], bboxes.length),
+      regions: mergeQualityRegions(patch, [], bboxes.length),
     };
   }
 
-  if (!lama.success) {
-    console.warn("LMT: LaMa neural inpainting incomplete, finishing with the Fast ladder:", lama.error);
+  if (!patch.success) {
+    console.warn(
+      `LMT: ${inpaintModelSpec(model).label} neural inpainting incomplete, finishing with the Fast ladder:`,
+      patch.error,
+    );
   }
 
   // The canvas now holds every finished patch (none if the model aborted
-  // before its first composite, since lama.ts writes only on success).
+  // before its first composite, since the wrappers write only on success).
   const working = ctx.getImageData(0, 0, canvas.width, canvas.height);
   const { strongFloor, noiseSigma } = pageStats(working);
-  const fast = await paintFastRegions(working, bboxes, lama.uncovered, strongFloor, noiseSigma, options);
+  const fast = await paintFastRegions(working, bboxes, patch.uncovered, strongFloor, noiseSigma, options);
   ctx.putImageData(working, 0, 0);
   return {
     url: canvas.toDataURL("image/png"),
-    regions: mergeQualityRegions(lama, fast, bboxes.length),
+    regions: mergeQualityRegions(patch, fast, bboxes.length),
   };
 }
 

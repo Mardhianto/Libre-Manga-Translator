@@ -11,8 +11,15 @@
     Compass,
   } from "lucide-svelte";
   import { type AppUpdateInfo, APP_UPDATE_CACHE_KEY } from "@/lib/app-version";
-  import { DefaultConfig, defaultLlmModelId, llmModelDef, normalizeDetectionModel, normalizeLlmModel, resolveLangGroup } from "@/lib/configs";
+  import { DefaultConfig, defaultLlmModelId, llmModelDef, localVisionAvailable, normalizeDetectionModel, normalizeLlmModel, resolveLangGroup } from "@/lib/configs";
   import { normalizeInpaintMethod } from "@/lib/inpaint/ladder";
+  import {
+    INPAINT_MODELS,
+    INPAINT_MODEL_ORDER,
+    inpaintModelSpec,
+    pickCachedInpaintModel,
+  } from "@/lib/inpaint/models";
+  import { normalizeInpaintModel } from "@/lib/inpaint/types";
   import { env } from "@/lib/env";
   import { untrack, onMount, onDestroy } from "svelte";
   import { openSetupTab, probeArtifactsCached } from "@/lib/utils";
@@ -58,6 +65,7 @@
   let scriptGate = $state(DefaultConfig.scriptGate);
   let ocrEngine = $state(DefaultConfig.ocrEngine);
   let inpaintMethod = $state(DefaultConfig.inpaintMethod);
+  let inpaintModel = $state(DefaultConfig.inpaintModel);
   let alwaysInpaint = $state(DefaultConfig.alwaysInpaint);
   let textFont = $state(DefaultConfig.bundleFonts[0].id);
   let customFonts = $state<{ name: string; dataUrl: string }[]>([]);
@@ -67,6 +75,8 @@
   let geminiModel = $state(DefaultConfig.geminiModels[0].id);
   let llmModel = $state(defaultLlmModelId());
   let llmTemperature = $state(DefaultConfig.llmTemperature);
+  let llmVision = $state(DefaultConfig.llmVision);
+  let serverVision = $state(DefaultConfig.serverVision);
   let serverHost = $state(DefaultConfig.serverHost);
   let serverSchema = $state(DefaultConfig.serverSchema);
   let serverModel = $state(DefaultConfig.serverModel);
@@ -162,6 +172,8 @@
           "local:cached-llms",
           "sync:llm-model",
           "sync:llm-temperature",
+          "sync:llm-vision",
+          "local:server-vision",
           "local:server-host",
           "local:server-schema",
           "local:server-model",
@@ -171,6 +183,7 @@
           "local:server-api-key",
           "sync:custom-site-rules",
           "sync:inpaint-method",
+          "sync:inpaint-model",
           "sync:always-inpaint",
           "sync:ocr-engine",
           "sync:script-gate",
@@ -200,6 +213,10 @@
       cachedLlms = Array.isArray(saved["local:cached-llms"]) ? saved["local:cached-llms"] : [];
       llmModel = normalizeLlmModel(saved["sync:llm-model"] ?? llmModel);
       llmTemperature = saved["sync:llm-temperature"] ?? llmTemperature;
+      llmVision =
+        Boolean(saved["sync:llm-vision"] ?? llmVision) &&
+        localVisionAvailable(llmModel);
+      serverVision = saved["local:server-vision"] ?? serverVision;
       serverHost = saved["local:server-host"] ?? serverHost;
       serverSchema = saved["local:server-schema"] ?? serverSchema;
       serverModel = saved["local:server-model"] ?? serverModel;
@@ -210,6 +227,7 @@
       serverApiKey = saved["local:server-api-key"] ?? serverApiKey;
       customRules = Array.isArray(saved["sync:custom-site-rules"]) ? saved["sync:custom-site-rules"] : [];
       inpaintMethod = normalizeInpaintMethod(saved["sync:inpaint-method"] ?? inpaintMethod);
+      inpaintModel = normalizeInpaintModel(saved["sync:inpaint-model"] ?? inpaintModel);
       alwaysInpaint = saved["sync:always-inpaint"] ?? alwaysInpaint;
 
       seriesContext = await loadSeriesContext(seriesName);
@@ -247,6 +265,8 @@
       { key: "local:custom-fonts", value: $state.snapshot(customFonts) },
       { key: "sync:llm-model", value: llmModel },
       { key: "sync:llm-temperature", value: llmTemperature },
+      { key: "sync:llm-vision", value: llmVision },
+      { key: "local:server-vision", value: serverVision },
       { key: "local:server-host", value: serverHost },
       { key: "local:server-schema", value: serverSchema },
       { key: "local:server-model", value: serverModel },
@@ -256,6 +276,7 @@
       { key: "local:server-api-key", value: serverApiKey },
       { key: "sync:custom-site-rules", value: $state.snapshot(customRules) },
       { key: "sync:inpaint-method", value: inpaintMethod },
+      { key: "sync:inpaint-model", value: inpaintModel },
       { key: "sync:always-inpaint", value: alwaysInpaint },
       { key: "sync:ocr-engine", value: ocrEngine },
     ]).catch((err) => console.warn("LMT: settings save failed:", err));
@@ -303,7 +324,8 @@
       detectionMinConfidence, skipBboxRefining, autoTranslate, autoTranslateConcurrency,
       ocrMinConfidence, ocrEngine, scriptGate, geminiKey, geminiModel, sourceLang, targetLang,
       detectionModel, currentMode, seriesContext.seriesName, seriesContext.summary, seriesContext.dictionary,
-      textFont, customFonts.length, inpaintMethod, alwaysInpaint, llmModel, llmTemperature, serverHost, serverSchema,
+      textFont, customFonts.length, inpaintMethod, inpaintModel, alwaysInpaint, llmModel, llmTemperature,
+      llmVision, serverVision, serverHost, serverSchema,
       serverModel, useServerApiKey, serverApiKey, customRules.length,
     ];
     debouncedSave();
@@ -346,26 +368,53 @@
     return { repo: DefaultConfig.rtdetrModelRepo, path: "detector-v4-s_int8.onnx" };
   }
 
-  /** Home quick-toggle gate: only switch to a target whose weights are cached. */
+  /**
+   * Home quick-toggle gate: only switch to Quality when *some* model's weights
+   * are cached. Probing only the selected model hid a cached AOT behind the
+   * default LaMa and refused the switch; the shared picker now swaps to the
+   * model that is actually on disk.
+   */
   async function toggleInpaint() {
     if (gateCheckBusy) return;
     if (inpaintMethod !== "quality") {
       gateCheckBusy = true;
       try {
-        const [cached] = await probeArtifactsCached([
-          { repo: DefaultConfig.lamaRepo, path: DefaultConfig.lamaModelPath },
-        ]);
-        if (!cached) {
+        const current = normalizeInpaintModel(inpaintModel);
+        const results = await probeArtifactsCached(
+          INPAINT_MODEL_ORDER.map((id) => ({
+            repo: INPAINT_MODELS[id].repo,
+            path: INPAINT_MODELS[id].path,
+          })),
+        );
+        const flags = Object.fromEntries(
+          INPAINT_MODEL_ORDER.map((id, i) => [id, results[i] === true]),
+        ) as Record<string, boolean>;
+        const picked = pickCachedInpaintModel(current, flags);
+        if (!flags[picked]) {
+          // Neither model is cached. Prefer an in-progress download for the
+          // hint so the message names the model that is actually arriving.
+          let hintModel = picked;
           let extra = "";
           try {
-            const snap = (await getManagedDownloads())["inpaint:lama"];
-            if (snap && (snap.status === "downloading" || snap.status === "paused")) {
-              extra = ` (${snap.status === "paused" ? "paused at" : "downloading"} ${Math.round(snap.fraction * 100)}%)`;
+            const snaps = await getManagedDownloads();
+            const active = INPAINT_MODEL_ORDER.map((id) => ({
+              id,
+              snap: snaps[INPAINT_MODELS[id].downloadKey],
+            })).find(
+              ({ snap }) =>
+                snap &&
+                (snap.status === "downloading" || snap.status === "paused"),
+            );
+            if (active?.snap) {
+              hintModel = active.id;
+              extra = ` (${active.snap.status === "paused" ? "paused at" : "downloading"} ${Math.round(active.snap.fraction * 100)}%)`;
             }
           } catch {}
-          flashGateHint("inpaint", `Quality needs download${extra} — get it in Config`);
+          const spec = INPAINT_MODELS[hintModel];
+          flashGateHint("inpaint", `${spec.label} needs download${extra} — get it in Config`);
           return;
         }
+        if (picked !== current) inpaintModel = picked;
       } finally {
         gateCheckBusy = false;
       }
@@ -676,7 +725,7 @@
             </button>
           </div>
           <span class="text-[11px] leading-tight {inpaintGateHint ? 'text-[var(--accent-amber)]' : 'text-[var(--text-dim)]'}">
-            {inpaintGateHint ?? (inpaintMethod === "quality" ? "Neural redraw behind text" : "Fast edge-blend fill")}
+            {inpaintGateHint ?? (inpaintMethod === "quality" ? `Neural redraw · ${inpaintModelSpec(inpaintModel).label}` : "Fast edge-blend fill")}
           </span>
         </div>
 
@@ -774,6 +823,12 @@
           bind:scriptGate
           bind:ocrEngine
           sourceLang={sourceLang}
+          mode={currentMode}
+          vision={currentMode === "api"
+            ? serverVision
+            : currentMode === "webgpu"
+              ? llmVision && localVisionAvailable(llmModel)
+              : false}
         />
 
         <div class="panel-card !p-2.5">
@@ -781,6 +836,8 @@
             {currentMode}
             bind:llmModel
             bind:llmTemperature
+            bind:llmVision
+            bind:serverVision
             bind:serverHost
             bind:serverSchema
             bind:serverModel
@@ -794,7 +851,7 @@
           />
         </div>
 
-        <InpaintSettings bind:inpaintMethod bind:alwaysInpaint />
+        <InpaintSettings bind:inpaintMethod bind:inpaintModel bind:alwaysInpaint />
 
         <GpuAccelerationPanel />
 

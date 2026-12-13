@@ -239,7 +239,7 @@
           <span class="font-semibold text-[var(--accent-cyan)]">Retranslating…</span>
         {:else}
           <span class="font-semibold text-[var(--accent-cyan)]">Retranslate with AI</span>
-          <span class="text-[var(--text-muted)]">Click: re-read bubble (OCR / vision)</span>
+          <span class="text-[var(--text-muted)]">Click: re-read bubble from the page</span>
           <span class="text-[var(--text-muted)]">Ctrl/⌘ + click: use captured text (skip OCR)</span>
         {/if}
       </div>

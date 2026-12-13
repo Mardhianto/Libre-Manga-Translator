@@ -12,6 +12,7 @@ import { releaseOcrEngines, textRecognise } from "./ocr/main";
 import {
   makeSiteRuleWithServer,
   translateWithServer,
+  translateWithServerVision,
 } from "./server/main";
 import { diagnosticsFromError } from "./server/validator";
 import { isTransientError } from "./request-retry";
@@ -24,17 +25,22 @@ import {
   makeSiteRuleLocal,
   releaseLocalLlmIdle,
   translateLocal,
+  translateLocalVision,
 } from "./webllm";
 import type { WllamaGpuCapability } from "./wllama";
-import { DefaultConfig, SUPPORTED_LANG_GROUPS, llmModelDef, normalizeDetectionModel, resolveLangGroup } from "./configs";
+import { DefaultConfig, SUPPORTED_LANG_GROUPS, llmModelDef, localVisionAvailable, normalizeDetectionModel, resolveLangGroup } from "./configs";
 import { env } from "./env";
 import { ensureGpuState, gpuEnabledFor, refreshGpuState } from "./gpu-runtime";
 import { checkWebGPUHighPerf, ensureWasmPaths } from "./hardware";
 import { downloadArtifactHF, isArtifactCached, yieldToMain } from "./utils";
 import { inpaintImageAuto, inpaintImageQuality } from "./inpaint/ladder";
+import { inpaintModelSpec } from "./inpaint/models";
+import { normalizeInpaintModel } from "./inpaint/types";
 import { getCachedSegmentation } from "./detections/segmentation";
+import { cropBoxesToDataUrls } from "./vision/crops";
 import { releaseGate } from "./gate/osd";
 import { releaseLama } from "./inpaint/lama";
+import { releaseAot } from "./inpaint/aot";
 
 /**
  * WebLLM reply for a mode that needs the local engine while the Translation
@@ -176,6 +182,44 @@ async function translateLocalRouted(
   }
   return translateLocal(
     ocrTexts,
+    targetLang,
+    sourceLang,
+    seriesContext,
+    def.id,
+    llmTemperature,
+    detectedLabel,
+    signal,
+  );
+}
+
+async function translateLocalVisionRouted(
+  crops: string[],
+  targetLang: string,
+  sourceLang: string,
+  seriesContext: SeriesContext | undefined,
+  llmModel: string,
+  llmTemperature: number,
+  detectedLabel?: string | null,
+  signal?: AbortSignal,
+): Promise<TranslateResult> {
+  const def = llmModelDef(llmModel);
+  // FIREFOX-gated so Chrome builds drop the wllama chunk + wasm entirely
+  // (dead-branch elimination at build time); mirrored in webllm.ts/setup.
+  if (def.engine === "wllama" && import.meta.env.FIREFOX) {
+    const { translateWithWllamaVision } = await import("./wllama");
+    return translateWithWllamaVision(
+      crops,
+      targetLang,
+      sourceLang,
+      seriesContext,
+      def.id,
+      llmTemperature,
+      detectedLabel,
+      signal,
+    );
+  }
+  return translateLocalVision(
+    crops,
     targetLang,
     sourceLang,
     seriesContext,
@@ -332,11 +376,13 @@ export async function handleTranslateImage(msg: any): Promise<unknown> {
     ocrEngine,
     llmModel,
     llmTemperature,
+    llmVision,
     serverHost,
     serverSchema,
     serverModel,
     useServerApiKey,
     serverApiKey,
+    serverVision,
     scriptGate,
     gateForce,
   } = msg.config;
@@ -345,6 +391,26 @@ export async function handleTranslateImage(msg: any): Promise<unknown> {
     enabled: scriptGate ?? true,
     force: gateForce ?? false,
   };
+
+  /**
+   * Resolve vision at the point of use: the engine decides whether Local can
+   * read images (wllama VLM rows on Firefox yes, WebLLM gated off), a stale
+   * Local flag must not survive a model switch, and Gemini is image-based on
+   * its own branch.
+   */
+  const canReadImagesLocally = localVisionAvailable(llmModel);
+  const visionEnabled =
+    currentMode === "webgpu"
+      ? Boolean(llmVision) && canReadImagesLocally
+      : currentMode === "api"
+        ? Boolean(serverVision)
+        : false;
+  /** A stale Local vision flag on a non-capable model must fail visibly. */
+  const visionStale =
+    currentMode === "webgpu" &&
+    Boolean(llmVision) &&
+    bboxes.length > 0 &&
+    !canReadImagesLocally;
   const stage = stageName(msg.type);
   const deadline = jobDeadline(msg.timeoutMs, stage);
 
@@ -448,8 +514,62 @@ export async function handleTranslateImage(msg: any): Promise<unknown> {
       await yieldToMain();
       const blocked = await localLlmBlocked();
       if (blocked) return blocked;
-      const tOcr = performance.now();
       const def = llmModelDef(llmModel);
+
+      if (visionStale) {
+        return {
+          error:
+            "Selected Local model cannot read images. Choose a vision-capable model or turn off “Enable Vision Mode”.",
+        };
+      }
+
+      if (visionEnabled && bboxes.length > 0) {
+        const tTrans = performance.now();
+        // Start the wllama probe before cropping so it resolves during canvas
+        // work. The branch stays FIREFOX-gated so Chrome builds drop the
+        // wllama chunk entirely (dead-branch elimination at build time).
+        const gpuProbe = startLocalGpuProbe(def);
+        const crops = await cropBoxesToDataUrls(src, bboxes, {
+          maxEdge: 512,
+          paddingPct: 0.06,
+          quality: 0.85,
+        });
+        const { backend, gpuUnavailableReason } = await resolveLocalBackend(
+          def,
+          gpuProbe,
+        );
+        if (def.engine === "wllama" && backend === "wasm") {
+          const hint = gpuUnavailableReason ? ` (${gpuUnavailableReason})` : "";
+          return {
+            error:
+              `Local model requires WebGPU acceleration on Firefox${hint}. ` +
+              `Enable "dom.webgpu.enabled" and "javascript.options.wasm_js_promise_integration" in about:config, or switch to API / Gemini mode.`,
+            gpuUnavailableReason,
+          };
+        }
+        const res = await translateLocalVisionRouted(
+          crops,
+          targetLang,
+          sourceLang,
+          seriesContext,
+          llmModel,
+          llmTemperature,
+          // No OCR gate label: the model reads the source itself.
+          undefined,
+          signal,
+        );
+        return {
+          ...res,
+          sourceTexts: res.sourceTexts ?? new Array(bboxes.length).fill(""),
+          gateSkip: new Array(bboxes.length).fill(null),
+          gate: { mode: "off", checked: 0, skipped: 0, unavailable: false },
+          timing: { translate: performance.now() - tTrans },
+          backend,
+          ...(gpuUnavailableReason ? { gpuUnavailableReason } : {}),
+        };
+      }
+
+      const tOcr = performance.now();
       // wllama-only WebGPU capability probe (Firefox builds), started before
       // OCR so it resolves during inference instead of adding latency. The
       // branch stays FIREFOX-gated so Chrome builds drop the wllama chunk
@@ -508,6 +628,31 @@ export async function handleTranslateImage(msg: any): Promise<unknown> {
     }
 
     if (currentMode === "api") {
+      if (visionEnabled && bboxes.length > 0) {
+        await yieldToMain();
+        const tTrans = performance.now();
+        const crops = await cropBoxesToDataUrls(src, bboxes, {
+          maxEdge: 768,
+          paddingPct: 0.06,
+          quality: 0.85,
+        });
+        const res = await translateWithServerVision(
+          crops,
+          targetLang,
+          sourceLang,
+          seriesContext,
+          serverConfig(msg.config),
+          undefined,
+          signal,
+        );
+        return {
+          ...res,
+          sourceTexts: res.sourceTexts ?? new Array(bboxes.length).fill(""),
+          gateSkip: new Array(bboxes.length).fill(null),
+          gate: { mode: "off", checked: 0, skipped: 0, unavailable: false },
+          timing: { translate: performance.now() - tTrans },
+        };
+      }
       await yieldToMain();
       const tOcr = performance.now();
       const ocrOut = await textRecognise(
@@ -656,32 +801,31 @@ export async function handleMakeSiteRule(msg: any): Promise<unknown> {
 
 export async function handleInpaintImage(msg: any): Promise<unknown> {
   const { src, bboxes, method, alwaysInpaint } = msg.data;
+  const model = normalizeInpaintModel(msg.data.model);
   const segmentation = getCachedSegmentation(src);
 
-  // "quality": standalone LaMa-first pass with Fast fallback per region.
+  // "quality": standalone neural pass with Fast fallback per region.
   // Anything else normalizes to the Fast ladder (no model rung).
   //
-  // LaMa is the only model on the Quality path; its GPU toggle is read
-  // inside `ensureLama()`, but the persisted state must be loaded before
-  // that call can resolve it (LMT-028).
+  // The GPU toggle is read inside the model wrapper, but the persisted state
+  // must be loaded before that call can resolve it (LMT-028).
   await Promise.all([yieldToMain(), ensureGpuState()]);
   if (method === "quality") {
-    // Pre-validate weights BEFORE touching LaMa: a missing/incomplete
-    // download must not trigger a silent ~207 MB re-fetch at translate
-    // time, and must never surface as an error — run the Fast ladder
-    // (Telea rung included) and switch the stored option back to fast.
-    let lamaCached = false;
+    // Pre-validate weights BEFORE touching the model: a missing/incomplete
+    // download must not trigger a silent re-fetch at translate time, and
+    // must never surface as an error — run the Fast ladder (Telea rung
+    // included) and switch the stored method back to fast. The user's model
+    // choice is preserved so re-enabling Quality keeps it.
+    const spec = inpaintModelSpec(model);
+    let modelCached = false;
     try {
-      lamaCached = await isArtifactCached(
-        DefaultConfig.lamaRepo,
-        DefaultConfig.lamaModelPath,
-      );
+      modelCached = await isArtifactCached(spec.repo, spec.path);
     } catch {
-      lamaCached = false;
+      modelCached = false;
     }
-    if (!lamaCached) {
+    if (!modelCached) {
       console.warn(
-        "[inpaint] LaMa weights not cached — quality requested without a complete download; running Fast ladder and switching option back to fast.",
+        `[inpaint] ${spec.label} weights not cached — quality requested without a complete download; running Fast ladder and switching option back to fast.`,
       );
       try {
         await storage.setItem("sync:inpaint-method", "fast");
@@ -690,7 +834,11 @@ export async function handleInpaintImage(msg: any): Promise<unknown> {
     }
   }
   return method === "quality"
-    ? inpaintImageQuality(src, bboxes, { segmentation, alwaysInpaint })
+    ? inpaintImageQuality(src, bboxes, {
+        segmentation,
+        alwaysInpaint,
+        model,
+      })
     : inpaintImageAuto(src, bboxes, { segmentation, alwaysInpaint });
 }
 
@@ -731,6 +879,7 @@ export async function handleGpuStateChanged(msg: any): Promise<{ success: true }
     releaseOcrEngines(),
     releaseGate(),
     releaseLama(),
+    releaseAot(),
   ]);
   const llmStillOn = gpuEnabledFor("llm");
   if (before && !llmStillOn) await releaseLocalLlmIdleRouted();
@@ -753,7 +902,8 @@ export async function handlePrefetchModel(msg: any): Promise<{ success: true }> 
   const { type, data } = msg.data ?? {};
   ensureWasmPaths();
   if (type === "inpaint") {
-    await downloadArtifactHF(DefaultConfig.lamaRepo, DefaultConfig.lamaModelPath, true);
+    const spec = inpaintModelSpec(data);
+    await downloadArtifactHF(spec.repo, spec.path, true);
   } else if (type === "ocr") {
     if (data === "manga-ocr") {
       await Promise.all([

@@ -6,6 +6,7 @@ import {
   MESSAGE_OVERHEAD_TOKENS,
   MIN_NUM_CTX,
   MIN_OUTPUT_TOKENS,
+  VISION_TOKENS_PER_IMAGE,
   budgetVerdict,
   estimateTokenDetail,
   estimateTokens,
@@ -111,6 +112,15 @@ describe("estimateTokens", () => {
   it("never reports fewer characters than a code point count would", () => {
     const { chars } = estimateTokenDetail("漫画");
     expect(chars).toBe(2);
+  });
+});
+
+describe("vision image budget", () => {
+  it("charges a conservative constant per image", () => {
+    // Under-estimating lets Ollama silently cut the prompt; 1k is the high
+    // constant chosen for VLMs with dynamic image encoders.
+    expect(VISION_TOKENS_PER_IMAGE).toBe(1024);
+    expect(VISION_TOKENS_PER_IMAGE).toBeGreaterThan(144);
   });
 });
 

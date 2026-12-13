@@ -1,6 +1,15 @@
 import { describe, it, expect } from "bun:test";
-import { prebuiltAppConfig } from "@mlc-ai/web-llm";
-import { DefaultConfig, resolveLangGroup, type LlmModelDef } from "../../src/lib/configs";
+import { ModelType, prebuiltAppConfig } from "@mlc-ai/web-llm";
+import {
+  DefaultConfig,
+  LOCAL_VISION_ENABLED,
+  localVisionAvailable,
+  normalizeLlmModel,
+  requireLlmModels,
+  resolveLangGroup,
+  type LlmModelDef,
+} from "../../src/lib/configs";
+import { llmAppConfig } from "../../src/lib/llm-engine";
 
 /**
  * `DefaultConfig.llmModels` is a *hand-picked subset* of WebLLM's prebuilt
@@ -17,10 +26,34 @@ import { DefaultConfig, resolveLangGroup, type LlmModelDef } from "../../src/lib
  * and covered by the GGUF checks below.
  */
 const prebuilt = new Map(prebuiltAppConfig.model_list.map((m) => [m.model_id, m]));
-const webllmModels = DefaultConfig.llmModels.filter(
+const webllmModels: LlmModelDef[] = DefaultConfig.llmModels.filter(
   (m) => (m.engine ?? "webllm") === "webllm",
 );
-const wllamaModels = DefaultConfig.llmModels.filter((m) => m.engine === "wllama");
+const wllamaModels: LlmModelDef[] = DefaultConfig.llmModels.filter(
+  (m) => m.engine === "wllama",
+);
+
+/** Run `fn` with a Firefox UA so `currentBrowser()` resolves the Firefox rows. */
+function withFirefoxUserAgent<T>(fn: () => T): T {
+  const descriptor = Object.getOwnPropertyDescriptor(
+    globalThis.navigator,
+    "userAgent",
+  );
+  Object.defineProperty(globalThis.navigator, "userAgent", {
+    value:
+      "Mozilla/5.0 (X11; Linux x86_64; rv:142.0) Gecko/20100101 Firefox/142.0",
+    configurable: true,
+  });
+  try {
+    return fn();
+  } finally {
+    if (descriptor) {
+      Object.defineProperty(globalThis.navigator, "userAgent", descriptor);
+    } else {
+      delete (globalThis.navigator as { userAgent?: string }).userAgent;
+    }
+  }
+}
 
 describe("Local LLM model list ↔ installed WebLLM", () => {
   it("every selectable model_id exists in the installed prebuilt list", () => {
@@ -32,12 +65,93 @@ describe("Local LLM model list ↔ installed WebLLM", () => {
     }
   });
 
-  it("only advertises models WebLLM can actually reload (no VLM/embedding)", () => {
+  it("only advertises chat models WebLLM can reload (LLM or VLM)", () => {
     for (const model of webllmModels) {
       const rec = prebuilt.get(model.id)!;
-      // ModelType.LLM === 0; VLM/embedding would need a different call shape.
-      expect(rec.model_type ?? 0, `${model.id} is not a plain LLM`).toBe(0);
+      const type = rec.model_type ?? ModelType.LLM;
+      expect(
+        [ModelType.LLM, ModelType.VLM],
+        `${model.id} is not a chat model (model_type=${type})`,
+      ).toContain(type);
     }
+  });
+
+  it("WebLLM rows mark exactly the upstream VLM ids as vision-capable", () => {
+    // The checkbox must follow upstream metadata, not a label guess. wllama
+    // rows are covered separately: their vision flag is mmproj metadata.
+    for (const model of webllmModels) {
+      const rec = prebuilt.get(model.id)!;
+      expect(
+        model.vision === true,
+        `${model.id}: vision=${model.vision ?? false} but upstream model_type=${
+          rec.model_type ?? ModelType.LLM
+        }`,
+      ).toBe(rec.model_type === ModelType.VLM);
+    }
+  });
+
+  it("every wllama VLM row declares the projector it loads", () => {
+    for (const model of wllamaModels) {
+      if (model.vision !== true) {
+        expect(
+          model.mmprojFile,
+          `${model.id} declares a projector without vision`,
+        ).toBeUndefined();
+        continue;
+      }
+      expect(
+        model.mmprojFile?.endsWith(".gguf"),
+        `${model.id} has no projector GGUF`,
+      ).toBe(true);
+      expect(
+        model.mmprojBytes,
+        `${model.id} has no exact projector size`,
+      ).toBeGreaterThan(0);
+      expect(
+        model.mmprojRepo ?? model.repo,
+        `${model.id} has no projector repo`,
+      ).toBeTruthy();
+    }
+  });
+
+  it("the shipped Qwen3.5-4B row is vision-capable", () => {
+    const shipped = wllamaModels.find(
+      (m) => m.id === "Qwen3.5-4B-Q3_K_M-GGUF",
+    )!;
+    expect(shipped.vision).toBe(true);
+    expect(shipped.mmprojFile).toBe("mmproj-F16.gguf");
+    expect(shipped.mmprojBytes).toBe(672423616);
+  });
+
+  it("keeps Phi-3.5-vision in the registry for a future WebLLM re-enable", () => {
+    expect(
+      webllmModels.some(
+        (model) =>
+          model.vision === true &&
+          prebuilt.get(model.id)?.model_type === ModelType.VLM,
+      ),
+    ).toBe(true);
+  });
+
+  it("normalizes stored VLM ids to a model this build can actually run", () => {
+    expect(LOCAL_VISION_ENABLED).toBe(false);
+    const webllmVlm = webllmModels.find((m) => m.vision === true)!;
+    const wllamaVlm = wllamaModels.find((m) => m.vision === true)!;
+
+    // Chrome/WebLLM: VLM vision is disabled, so the stored id falls back.
+    expect(normalizeLlmModel(webllmVlm.id)).toBe(requireLlmModels()[0].id);
+    expect(localVisionAvailable(webllmVlm.id)).toBe(false);
+
+    // Firefox/wllama: the VLM row is selectable and its vision path is live.
+    withFirefoxUserAgent(() => {
+      expect(normalizeLlmModel(wllamaVlm.id)).toBe(wllamaVlm.id);
+      expect(localVisionAvailable(wllamaVlm.id)).toBe(true);
+      expect(localVisionAvailable(webllmVlm.id)).toBe(false);
+    });
+
+    expect(normalizeLlmModel("not-a-real-model")).toBe(
+      requireLlmModels()[0].id,
+    );
   });
 
   it("llmModelOverrides only patches real WebLLM ids", () => {
@@ -46,6 +160,16 @@ describe("Local LLM model list ↔ installed WebLLM", () => {
     const ids = new Set(prebuiltAppConfig.model_list.map((m) => m.model_id));
     for (const id of Object.keys(DefaultConfig.llmModelOverrides)) {
       expect(ids.has(id), `${id} is not a WebLLM prebuilt id`).toBe(true);
+    }
+  });
+
+  it("overrides applied by llmAppConfig keep every WebLLM record addressable", async () => {
+    const appConfig = await llmAppConfig();
+    const ids = new Set(appConfig.model_list.map((m) => m.model_id));
+    for (const model of webllmModels) {
+      expect(ids.has(model.id), `${model.id} vanished from llmAppConfig`).toBe(
+        true,
+      );
     }
   });
 
@@ -74,16 +198,21 @@ describe("Local LLM model list ↔ installed WebLLM", () => {
   it("every wllama row carries the GGUF repo + file it downloads", () => {
     for (const model of wllamaModels) {
       expect(model.repo, `${model.id} has no repo`).toBeTruthy();
-      expect(model.file?.endsWith(".gguf"), `${model.id} has no .gguf file`).toBe(true);
-      expect(model.bytes, `${model.id} has no exact byte size`).toBeGreaterThan(0);
+      expect(
+        model.file?.endsWith(".gguf"),
+        `${model.id} has no .gguf file`,
+      ).toBe(true);
+      expect(
+        model.bytes,
+        `${model.id} has no exact byte size`,
+      ).toBeGreaterThan(0);
     }
   });
 
-  it("the default model is the first WebLLM entry and normalizes to itself", () => {
-    const first = webllmModels[0].id;
-    expect(prebuilt.has(first)).toBe(true);
+  it("the default model normalizes to itself", () => {
+    const first = requireLlmModels()[0].id;
     // Unknown/deprecated ids must land on a model that exists upstream.
-    expect(prebuilt.has(webllmModels[0].id)).toBe(true);
+    expect(normalizeLlmModel(first)).toBe(first);
   });
 });
 

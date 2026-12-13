@@ -6,6 +6,10 @@ import {
   type InpaintRegionResult,
 } from "@/lib/inpaint/ladder";
 import {
+  normalizeInpaintModel,
+  type InpaintModel,
+} from "@/lib/inpaint/types";
+import {
   imageToBase64,
   exportCanvasToJpeg,
   BUNDLED_FONT_STACKS,
@@ -37,12 +41,14 @@ export {
  * Method selection is user-configurable via `sync:inpaint-method`:
  *   "fast"    → model-free ladder: per-region fitted mask, planar fill ->
  *              denoise -> Telea, each rung decline-gated (default).
- *   "quality" → standalone LaMa-first pass per region, falling back into the
- *              Fast ladder where LaMa declines (slower, ~207 MB download).
+ *   "quality" → standalone neural pass per region (`sync:inpaint-model`:
+ *              LaMa by default, AOT-GAN optional), falling back into the Fast
+ *              ladder where the model declines.
  * Legacy stored values ("auto", "telea", old edge-blend "fast") all read as
- * "fast". Falls back to local pixel-buffer inpainting if offscreen fails or
- * times out. Returns the inpainted data URL, which pipeline produced it
- * ("fast" | "quality" | "fallback"), and per-region provenance.
+ * "fast"; unknown model values read as LaMa. Falls back to local pixel-buffer
+ * inpainting if offscreen fails or times out. Returns the inpainted data URL,
+ * which pipeline produced it ("fast" | "quality" | "fallback"), and per-region
+ * provenance.
  */
 export async function inpaintImage(
   imageSrc: string,
@@ -50,11 +56,15 @@ export async function inpaintImage(
 ): Promise<{
   url: string;
   method: "fast" | "quality" | "fallback";
+  model?: InpaintModel;
   regions?: InpaintRegionResult[];
   error?: string;
 }> {
   const method = normalizeInpaintMethod(
     await storage.getItem<string>("sync:inpaint-method"),
+  );
+  const model = normalizeInpaintModel(
+    await storage.getItem<string>("sync:inpaint-model"),
   );
   const alwaysInpaint =
     (await storage.getItem<boolean>("sync:always-inpaint")) ??
@@ -67,7 +77,7 @@ export async function inpaintImage(
   try {
     const response = await browser.runtime.sendMessage({
       type: "INPAINT_IMAGE",
-      data: { src: imageSrc, bboxes, method, alwaysInpaint },
+      data: { src: imageSrc, bboxes, method, model, alwaysInpaint },
     });
 
     if (response?.error) throw new Error(response.error);
@@ -77,7 +87,12 @@ export async function inpaintImage(
       regions?: InpaintRegionResult[];
     };
     if (!result?.url) throw new Error("inpaint returned no image");
-    return { url: result.url, method, regions: result.regions };
+    return {
+      url: result.url,
+      method,
+      model: method === "quality" ? model : undefined,
+      regions: result.regions,
+    };
   } catch (err) {
     const message = (err as Error).message;
     console.warn(

@@ -6,7 +6,7 @@
  *   direct URL → used as-is, cacheName "direct-model-cache".
  *
  * Usage:
- *   bun scripts/pin-model-hashes.ts --list    # no network, list 31 artifacts
+ *   bun scripts/pin-model-hashes.ts --list    # no network, list 32 artifacts
  *   bun scripts/pin-model-hashes.ts           # download all, write scripts/model-hashes.json + print TS snippet
  *   bun scripts/pin-model-hashes.ts --check   # re-download, compare vs KNOWN_MODEL_SHA256, exit 1 on mismatch
  *
@@ -52,6 +52,7 @@ function buildArtifacts(): Artifact[] {
     hf(DefaultConfig.mangaOcrRepo, "vocab.txt"),
     hf(env.ppocrv6MangaRepo, "ppocr-rec-v6-small-manga.onnx"),
     hf(DefaultConfig.lamaRepo, DefaultConfig.lamaModelPath),
+    hf(DefaultConfig.aotModelRepo, DefaultConfig.aotModelFile),
     hf(DefaultConfig.gateRepo, DefaultConfig.gateModelPath),
     hf(DefaultConfig.gateRepo, DefaultConfig.gateLabelsPath),
   ];

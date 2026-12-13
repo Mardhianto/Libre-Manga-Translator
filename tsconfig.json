@@ -4,5 +4,6 @@
     "useDefineForClassFields": true,
     "noUncheckedIndexedAccess": false,
     "verbatimModuleSyntax": false
-  }
+  },
+  "exclude": ["references", ".output"]
 }

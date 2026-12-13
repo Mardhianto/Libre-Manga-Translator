@@ -1,13 +1,15 @@
 <script lang="ts">
   import { Check, Eye, EyeOff, ChevronRight, ChevronDown, ChevronUp } from "lucide-svelte";
+  import { DefaultConfig } from "@/lib/configs";
   import apiModeNotes from "../apiModeNotes.json";
 
   let {
     serverHost = $bindable(""),
     serverSchema = $bindable("openai"),
     serverModel = $bindable(""),
-    serverNumCtx = $bindable(4096),
+    serverNumCtx = $bindable(DefaultConfig.serverNumCtx),
     serverDisableThinking = $bindable(false),
+    serverVision = $bindable(false),
     useServerApiKey = $bindable(false),
     serverApiKey = $bindable(""),
     onBack,
@@ -18,6 +20,7 @@
     serverModel?: string;
     serverNumCtx?: number;
     serverDisableThinking?: boolean;
+    serverVision?: boolean;
     useServerApiKey?: boolean;
     serverApiKey?: string;
     onBack: () => void;
@@ -32,7 +35,7 @@
       defaultHost: "http://localhost:11434",
       defaultSchema: "ollama",
       defaultModel: "qwen3.5:4b",
-      defaultNumCtx: 4096,
+      defaultNumCtx: DefaultConfig.serverNumCtx,
       defaultDisableThinking: true,
       requiresApiKey: false,
       noteKey: "ollama",
@@ -47,7 +50,7 @@
       defaultHost: "http://localhost:1234",
       defaultSchema: "lmstudio",
       defaultModel: "",
-      defaultNumCtx: 4096,
+      defaultNumCtx: DefaultConfig.serverNumCtx,
       defaultDisableThinking: true,
       requiresApiKey: false,
       noteKey: "lmstudio",
@@ -58,7 +61,7 @@
       defaultHost: "http://localhost:1337",
       defaultSchema: "openai",
       defaultModel: "",
-      defaultNumCtx: 4096,
+      defaultNumCtx: DefaultConfig.serverNumCtx,
       defaultDisableThinking: false,
       requiresApiKey: false,
       noteKey: "jan",
@@ -69,7 +72,7 @@
       defaultHost: "http://localhost:8888",
       defaultSchema: "openai",
       defaultModel: "",
-      defaultNumCtx: 4096,
+      defaultNumCtx: DefaultConfig.serverNumCtx,
       defaultDisableThinking: false,
       requiresApiKey: false,
       noteKey: "unsloth",
@@ -80,7 +83,7 @@
       defaultHost: "http://localhost:8080/v1",
       defaultSchema: "openai",
       defaultModel: "",
-      defaultNumCtx: 4096,
+      defaultNumCtx: DefaultConfig.serverNumCtx,
       defaultDisableThinking: false,
       requiresApiKey: true,
       noteKey: "llamacpp",
@@ -91,7 +94,7 @@
       defaultHost: "http://localhost:5001/v1",
       defaultSchema: "openai",
       defaultModel: "",
-      defaultNumCtx: 4096,
+      defaultNumCtx: DefaultConfig.serverNumCtx,
       defaultDisableThinking: false,
       requiresApiKey: false,
       noteKey: "koboldcpp",
@@ -102,7 +105,7 @@
       defaultHost: "http://localhost:8080",
       defaultSchema: "openai",
       defaultModel: "",
-      defaultNumCtx: 4096,
+      defaultNumCtx: DefaultConfig.serverNumCtx,
       defaultDisableThinking: false,
       requiresApiKey: false,
       noteKey: "localai",
@@ -113,7 +116,7 @@
       defaultHost: "http://localhost:8000",
       defaultSchema: "openai",
       defaultModel: "",
-      defaultNumCtx: 4096,
+      defaultNumCtx: DefaultConfig.serverNumCtx,
       defaultDisableThinking: false,
       requiresApiKey: true,
       noteKey: "cherrystudio",
@@ -124,7 +127,7 @@
       defaultHost: "",
       defaultSchema: "openai",
       defaultModel: "",
-      defaultNumCtx: 4096,
+      defaultNumCtx: DefaultConfig.serverNumCtx,
       defaultDisableThinking: false,
       requiresApiKey: false,
       noteKey: null,
@@ -424,6 +427,33 @@
         {/if}
       </p>
     </div>
+
+    <label class="flex items-start gap-2.5 cursor-pointer group select-none">
+      <div class="relative flex items-center shrink-0 mt-0.5">
+        <input
+          type="checkbox"
+          bind:checked={serverVision}
+          class="peer sr-only"
+        />
+        <div
+          class="h-4 w-4 rounded-[4px] border border-[var(--border-line)] bg-[var(--bg-void)] peer-checked:bg-[var(--accent-cyan)] peer-checked:border-[var(--accent-cyan)] transition-all flex items-center justify-center"
+        >
+          <Check
+            size={11}
+            class="text-[#05040b] scale-0 peer-checked:scale-100 transition-transform stroke-[3]"
+          />
+        </div>
+      </div>
+      <span
+        class="text-xs font-medium text-[var(--text-primary)] group-hover:text-[var(--accent-cyan)] transition-colors"
+      >
+        Enable Vision Mode
+        <span class="block text-[10px] text-[var(--text-dim)] font-normal leading-snug mt-0.5">
+          Sends bubble crops to your server instead of OCR text. Only enable if the
+          selected server model accepts image input.
+        </span>
+      </span>
+    </label>
 
     <label class="flex items-center gap-2.5 cursor-pointer group select-none">
       <div class="relative flex items-center shrink-0">

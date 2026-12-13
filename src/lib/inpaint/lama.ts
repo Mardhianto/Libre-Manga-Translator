@@ -5,9 +5,21 @@ import { gpuEnabledFor } from "../gpu-runtime";
 import type { Fitted } from "./fit";
 import { dilate, type Mask } from "./mask";
 import {
+  createLocalCanvas,
+  drawClusterMask,
+  mergeBubbleClusters,
+  settleModelPatch,
+  snapPatchDim,
+  INPAINT_MASK_STROKE_WIDTH,
+  INPAINT_MIN_PATCH_DIM,
+  INPAINT_PATCH_BUCKET,
+  INPAINT_PATCH_PAD,
+  type ModelClusterRecord,
+  type ModelPatchResult,
+} from "./patch-plan";
+import {
   ISOLATION_FEATHER,
   ISOLATION_RADIUS,
-  LAMA_MIN_PATCH_DIM,
   MAX_BOX,
   MODEL_INPUT,
   TILE_HANDOFF,
@@ -22,87 +34,28 @@ let sessionWasmFallback = false;
 export const lamaReady = (): boolean => !!session;
 export const getLastLamaError = (): string | null => lastLamaError;
 
-/** Padding margin around each speech bubble component in pixels (matches XianScan pad = 24). */
-export const LAMA_PATCH_PAD = 24;
-/** Dimension snapping bucket size to avoid GPU driver shader recompilation pauses (matches XianScan DirectML 64px rule). */
-export const LAMA_BUCKET_SIZE = 64;
-/** Stroke expansion applied to the box-rect masks to swallow character anti-aliasing edges. */
-export const LAMA_MASK_STROKE_WIDTH = 4;
+/** Padding margin around each speech bubble component in pixels. */
+export const LAMA_PATCH_PAD = INPAINT_PATCH_PAD;
+/** Dimension snapping bucket size to avoid GPU driver shader recompilation pauses. */
+export const LAMA_BUCKET_SIZE = INPAINT_PATCH_BUCKET;
+/** Stroke expansion applied to the box-rect masks to swallow anti-aliasing edges. */
+export const LAMA_MASK_STROKE_WIDTH = INPAINT_MASK_STROKE_WIDTH;
+/** Degenerate patch floor; exported for the self-check. */
+export const LAMA_MIN_PATCH_DIM = INPAINT_MIN_PATCH_DIM;
 
-interface BoundingBoxCluster {
-  minX: number;
-  minY: number;
-  maxX: number;
-  maxY: number;
-  indices: number[];
-}
-
-export type LamaClusterOutcome = "painted" | "skipped-size" | "failed";
-
-/**
- * What the model actually did to one cluster. Clustering merges nearby boxes,
- * so a cluster can own several bbox indices — the unit the model paints is the
- * cluster, and the timing below is measured for it, never divided out.
- */
-export interface LamaClusterRecord {
-  cluster: number;
-  /** bbox indices this cluster covers. */
-  indices: number[];
-  /** Measured wall time for this cluster; 0 when it was never attempted. */
-  ms: number;
-  outcome: LamaClusterOutcome;
-}
-
-export interface LamaPatchResult {
-  /** False when a cluster threw; size-skipped clusters are not a failure. */
-  success: boolean;
-  error: string | null;
-  /** Recorded clusters, in attempt order. Clusters after an abort are absent. */
-  clusters: LamaClusterRecord[];
-  /** bbox indices the model repainted. */
-  painted: number[];
-  /** Every other index: size-skipped, failed, or never attempted. */
-  uncovered: number[];
-}
-
-function createLocalCanvas(w: number, h: number): HTMLCanvasElement | OffscreenCanvas {
-  if (typeof OffscreenCanvas !== "undefined") {
-    return new OffscreenCanvas(w, h);
-  }
-  if (typeof document !== "undefined") {
-    const c = document.createElement("canvas");
-    c.width = w;
-    c.height = h;
-    return c;
-  }
-  throw new Error("No canvas implementation available");
-}
+/** Kept as aliases so existing imports/tests keep their model-specific names. */
+export type LamaClusterRecord = ModelClusterRecord;
+export type LamaPatchResult = ModelPatchResult;
 
 export async function renderLamaPatches(
   canvas: HTMLCanvasElement,
   ctx: CanvasRenderingContext2D,
   bboxes: Bbox[],
-): Promise<LamaPatchResult> {
-  const records: LamaClusterRecord[] = [];
+): Promise<ModelPatchResult> {
+  const records: ModelClusterRecord[] = [];
 
-  /**
-   * Painted-ness is derived from the records, never asserted, so an aborted
-   * loop cannot report a region as covered that the model never saw.
-   */
-  const settle = (error: string | null): LamaPatchResult => {
-    const painted: number[] = [];
-    for (const r of records) {
-      if (r.outcome === "painted") painted.push(...r.indices);
-    }
-    const covered = new Set(painted);
-    return {
-      success: error === null,
-      error,
-      clusters: records,
-      painted,
-      uncovered: bboxes.map((_, i) => i).filter((i) => !covered.has(i)),
-    };
-  };
+  const settle = (error: string | null): ModelPatchResult =>
+    settleModelPatch("lama", records, bboxes.length, error);
 
   const ready = await ensureLama();
   if (!ready || !session) {
@@ -118,45 +71,8 @@ export async function renderLamaPatches(
   const width = canvas.width;
   const height = canvas.height;
 
-  // 1. Group text boxes that belong to the same bubble component: each box is
-  //    padded by LAMA_PATCH_PAD, so boxes up to 2 × LAMA_PATCH_PAD apart merge.
-  const boxes: BoundingBoxCluster[] = bboxes.map((b, idx) => ({
-    minX: b.x1,
-    minY: b.y1,
-    maxX: b.x2,
-    maxY: b.y2,
-    indices: [idx],
-  }));
-
-  let merged = true;
-  while (merged) {
-    merged = false;
-    for (let i = 0; i < boxes.length; i++) {
-      for (let j = i + 1; j < boxes.length; j++) {
-        const a = boxes[i];
-        const b = boxes[j];
-        const intersects = !(
-          a.maxX + LAMA_PATCH_PAD < b.minX - LAMA_PATCH_PAD ||
-          a.minX - LAMA_PATCH_PAD > b.maxX + LAMA_PATCH_PAD ||
-          a.maxY + LAMA_PATCH_PAD < b.minY - LAMA_PATCH_PAD ||
-          a.minY - LAMA_PATCH_PAD > b.maxY + LAMA_PATCH_PAD
-        );
-        if (intersects) {
-          boxes[i] = {
-            minX: Math.min(a.minX, b.minX),
-            minY: Math.min(a.minY, b.minY),
-            maxX: Math.max(a.maxX, b.maxX),
-            maxY: Math.max(a.maxY, b.maxY),
-            indices: [...a.indices, ...b.indices],
-          };
-          boxes.splice(j, 1);
-          merged = true;
-          break;
-        }
-      }
-      if (merged) break;
-    }
-  }
+  // 1. Group text boxes that belong to the same bubble component.
+  const boxes = mergeBubbleClusters(bboxes, LAMA_PATCH_PAD);
 
   // 2. Process each bubble cluster independently at 1:1 native resolution
   for (let i = 0; i < boxes.length; i++) {
@@ -183,8 +99,8 @@ export async function renderLamaPatches(
     const patchMs = () => Math.round(performance.now() - tPatch);
 
     // Snap dimensions to 64px multiple
-    const snapW = Math.max(64, Math.ceil(pw / LAMA_BUCKET_SIZE) * LAMA_BUCKET_SIZE);
-    const snapH = Math.max(64, Math.ceil(ph / LAMA_BUCKET_SIZE) * LAMA_BUCKET_SIZE);
+    const snapW = snapPatchDim(pw, LAMA_BUCKET_SIZE);
+    const snapH = snapPatchDim(ph, LAMA_BUCKET_SIZE);
 
     // Crop patch image from current canvas
     const patchCanvas = createLocalCanvas(snapW, snapH);
@@ -194,27 +110,14 @@ export async function renderLamaPatches(
     // Prepare patch mask: solid black, white for text bboxes with 4px stroke expansion
     const maskCanvas = createLocalCanvas(snapW, snapH);
     const maskCtx = (maskCanvas as any).getContext("2d", { willReadFrequently: true })!;
-    maskCtx.fillStyle = "black";
-    maskCtx.fillRect(0, 0, snapW, snapH);
-
-    maskCtx.fillStyle = "white";
-    maskCtx.strokeStyle = "white";
-    maskCtx.lineWidth = LAMA_MASK_STROKE_WIDTH;
-    maskCtx.lineJoin = "round";
-    maskCtx.lineCap = "round";
-
-    for (const idx of b.indices) {
-      const bbox = bboxes[idx];
-      const bx = bbox.x1 - x0;
-      const by = bbox.y1 - y0;
-      const bw = Math.max(1, bbox.x2 - bbox.x1);
-      const bh = Math.max(1, bbox.y2 - bbox.y1);
-
-      maskCtx.beginPath();
-      maskCtx.rect(bx, by, bw, bh);
-      maskCtx.fill();
-      maskCtx.stroke();
-    }
+    drawClusterMask(
+      maskCtx,
+      bboxes,
+      b.indices,
+      x0,
+      y0,
+      LAMA_MASK_STROKE_WIDTH,
+    );
 
     const totalPx = snapW * snapH;
     const imgData = patchCtx.getImageData(0, 0, snapW, snapH).data;
@@ -383,6 +286,8 @@ export async function releaseLama(): Promise<void> {
     }
     session = null;
   }
+  // A released session must be allowed to try GPU again (hardware toggle).
+  sessionWasmFallback = false;
 }
 
 /** Compute 1-D tile origins along an axis spanning extent from start. */

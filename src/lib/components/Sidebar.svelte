@@ -17,8 +17,9 @@ import { onDestroy } from "svelte";
     ExternalLink,
   } from "lucide-svelte";
   import { type AppUpdateInfo, APP_UPDATE_CACHE_KEY } from "@/lib/app-version";
-  import { DefaultConfig, defaultLlmModelId, llmModelDef, normalizeDetectionModel, normalizeLlmModel, resolveLangGroup } from "@/lib/configs";
+  import { DefaultConfig, defaultLlmModelId, llmModelDef, localVisionAvailable, normalizeDetectionModel, normalizeLlmModel, resolveLangGroup } from "@/lib/configs";
   import { normalizeInpaintMethod } from "@/lib/inpaint/ladder";
+  import { normalizeInpaintModel } from "@/lib/inpaint/types";
   import { openSetupTab } from "@/lib/utils";
   import DetectionSettings from "./settings/DetectionSettings.svelte";
   import AutoTranslateToggle from "./settings/AutoTranslateToggle.svelte";
@@ -56,6 +57,8 @@ import { onDestroy } from "svelte";
   let scriptGate = $state(DefaultConfig.scriptGate);
   let llmModel = $state(defaultLlmModelId());
   let llmTemperature = $state(DefaultConfig.llmTemperature);
+  let llmVision = $state(DefaultConfig.llmVision);
+  let serverVision = $state(DefaultConfig.serverVision);
   let serverHost = $state(DefaultConfig.serverHost);
   let serverSchema = $state(DefaultConfig.serverSchema);
   let serverModel = $state(DefaultConfig.serverModel);
@@ -66,8 +69,21 @@ import { onDestroy } from "svelte";
   let geminiKey = $state("");
   let geminiModel = $state(DefaultConfig.geminiModels[0].id);
   let cachedLlms = $state<string[]>([]);
+  /**
+   * Effective image path for UI notices/warm-up. Mirrors the offscreen rule:
+   * API vision when enabled; Local vision only while the selected model can
+   * actually run it (wllama VLM rows on Firefox); Gemini is always image-based.
+   */
+  const visionEnabled = $derived(
+    currentMode === "api"
+      ? serverVision
+      : currentMode === "webgpu"
+        ? llmVision && localVisionAvailable(llmModel)
+        : false,
+  );
   let textFont = $state(DefaultConfig.bundleFonts[0].id);
   let inpaintMethod = $state(DefaultConfig.inpaintMethod);
+  let inpaintModel = $state(DefaultConfig.inpaintModel);
   let alwaysInpaint = $state(DefaultConfig.alwaysInpaint);
   let ocrEngine = $state(DefaultConfig.ocrEngine);
   let customFonts = $state<{ name: string; dataUrl: string }[]>([]);
@@ -192,6 +208,8 @@ import { onDestroy } from "svelte";
         "local:custom-fonts",
         "sync:llm-model",
         "sync:llm-temperature",
+        "sync:llm-vision",
+        "local:server-vision",
         "local:server-host",
         "local:server-schema",
         "local:server-model",
@@ -201,6 +219,7 @@ import { onDestroy } from "svelte";
         "local:server-api-key",
         "sync:custom-site-rules",
         "sync:inpaint-method",
+        "sync:inpaint-model",
         "sync:always-inpaint",
         "sync:ocr-engine",
         "sync:script-gate",
@@ -226,6 +245,10 @@ import { onDestroy } from "svelte";
       customFonts = Array.isArray(saved["local:custom-fonts"]) ? saved["local:custom-fonts"] : [];
       llmModel = normalizeLlmModel(saved["sync:llm-model"] ?? llmModel);
       llmTemperature = saved["sync:llm-temperature"] ?? llmTemperature;
+      llmVision =
+        Boolean(saved["sync:llm-vision"] ?? llmVision) &&
+        localVisionAvailable(llmModel);
+      serverVision = saved["local:server-vision"] ?? serverVision;
       serverHost = saved["local:server-host"] ?? serverHost;
       serverSchema = saved["local:server-schema"] ?? serverSchema;
       serverModel = saved["local:server-model"] ?? serverModel;
@@ -237,6 +260,9 @@ import { onDestroy } from "svelte";
       customRules = saved["sync:custom-site-rules"] ?? customRules;
       inpaintMethod = normalizeInpaintMethod(
         saved["sync:inpaint-method"] ?? inpaintMethod,
+      );
+      inpaintModel = normalizeInpaintModel(
+        saved["sync:inpaint-model"] ?? inpaintModel,
       );
       alwaysInpaint = saved["sync:always-inpaint"] ?? alwaysInpaint;
       scriptGate = saved["sync:script-gate"] ?? scriptGate;
@@ -279,6 +305,8 @@ import { onDestroy } from "svelte";
       { key: "local:custom-fonts", value: $state.snapshot(customFonts) },
       { key: "sync:llm-model", value: llmModel },
       { key: "sync:llm-temperature", value: llmTemperature },
+      { key: "sync:llm-vision", value: llmVision },
+      { key: "local:server-vision", value: serverVision },
       { key: "local:server-host", value: serverHost },
       { key: "local:server-schema", value: serverSchema },
       { key: "local:server-model", value: serverModel },
@@ -288,6 +316,7 @@ import { onDestroy } from "svelte";
       { key: "local:server-api-key", value: serverApiKey },
       { key: "sync:custom-site-rules", value: $state.snapshot(customRules) },
       { key: "sync:inpaint-method", value: inpaintMethod },
+      { key: "sync:inpaint-model", value: inpaintModel },
       { key: "sync:always-inpaint", value: alwaysInpaint },
       { key: "sync:ocr-engine", value: ocrEngine },
       { key: "sync:script-gate", value: scriptGate },
@@ -336,8 +365,9 @@ import { onDestroy } from "svelte";
       detectionMinConfidence, skipBboxRefining, autoTranslate, autoTranslateConcurrency, ocrMinConfidence, scriptGate, ocrEngine,
       geminiKey, geminiModel, sourceLang, targetLang, detectionModel, currentMode,
       seriesContext.seriesName, seriesContext.summary, seriesContext.dictionary,
-      textFont, customFonts.length, inpaintMethod, alwaysInpaint, llmModel, llmTemperature,
-      serverHost, serverSchema, serverModel, useServerApiKey, serverApiKey, customRules.length,
+      textFont, customFonts.length, inpaintMethod, inpaintModel, alwaysInpaint, llmModel, llmTemperature,
+      llmVision, serverVision, serverHost, serverSchema, serverModel, useServerApiKey, serverApiKey,
+      customRules.length,
     ];
     debouncedSave();
   });
@@ -347,6 +377,7 @@ import { onDestroy } from "svelte";
   // loader while the download lands.
   $effect(() => {
     if (loadingSettings) return;
+    if (visionEnabled) return;
     const isOcrMode = currentMode === "webgpu" || currentMode === "api";
     const switchedToLocal = currentMode !== prevMode && isOcrMode;
     const groupChanged =
@@ -584,6 +615,8 @@ import { onDestroy } from "svelte";
                   {currentMode}
                   bind:llmModel
                   bind:llmTemperature
+                  bind:llmVision
+                  bind:serverVision
                   bind:serverHost
                   bind:serverSchema
                   bind:serverModel
@@ -685,6 +718,8 @@ import { onDestroy } from "svelte";
               bind:scriptGate
               bind:ocrEngine
               sourceLang={sourceLang}
+              mode={currentMode}
+              vision={visionEnabled}
             />
           </div>
         {/if}
@@ -692,7 +727,7 @@ import { onDestroy } from "svelte";
         <!-- ── TAB 3: RENDERING & CONTEXT ── -->
         {#if activeSection === "appearance"}
           <div class="space-y-3">
-            <InpaintSettings bind:inpaintMethod bind:alwaysInpaint />
+            <InpaintSettings bind:inpaintMethod bind:inpaintModel bind:alwaysInpaint />
 
             <TypographySettings bind:textFont bind:customFonts />
 

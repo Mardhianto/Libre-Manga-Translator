@@ -9,8 +9,11 @@
     Square,
   } from "lucide-svelte";
   import {
+    DefaultConfig,
     defaultLlmModelId,
     llmModelDef,
+    localVisionAvailable,
+    normalizeLlmModel,
     visibleLlmModels,
   } from "@/lib/configs";
   import type { MLCEngine } from "@mlc-ai/web-llm";
@@ -31,8 +34,11 @@
         )
       : import("@mlc-ai/web-llm");
 
-  const browserLlmModels = visibleLlmModels();
+  const browserLlmModels = visibleLlmModels().filter(
+    (m) => m.vision !== true || localVisionAvailable(m.id),
+  );
   let selectedLlmModel = $state(defaultLlmModelId());
+  let llmVision = $state(DefaultConfig.llmVision);
   let llmDownloading = $state(false);
   let llmProgress = $state(0);
   let llmProgressText = $state("Preparing...");
@@ -77,9 +83,19 @@
     if (modelParam) {
       // Prefer a known browser-appropriate model; allow unknown IDs if clean=1
       // so users can delete obsolete cached models from the other build target.
-      selectedLlmModel = llmModelDef(modelParam).id !== modelParam && params.get("clean") === "1"
-        ? modelParam
-        : llmModelDef(modelParam).id;
+      selectedLlmModel =
+        llmModelDef(modelParam).id !== modelParam && params.get("clean") === "1"
+          ? modelParam
+          : normalizeLlmModel(modelParam);
+    }
+
+    // Vision state is owned by the setup/settings toggle; a deep-link update
+    // must include the projector when the user already enabled vision.
+    try {
+      const items = await storage.getItems(["sync:llm-vision"]);
+      llmVision = Boolean(items[0]?.value);
+    } catch {
+      // keep the default
     }
 
     // Cache probe + feature gate: unknown → keep every row enabled.
@@ -134,27 +150,20 @@
     }
   }
 
-  async function checkLlmStatus(): Promise<boolean> {
+  async function checkLlmStatus(requireMmproj = false): Promise<boolean> {
     llmError = null;
     const def = llmModelDef(selectedLlmModel);
     if (def.engine === "wllama" && import.meta.env.FIREFOX) {
       if (!def.repo || !def.file) return false;
       try {
-        const url = `https://huggingface.co/${def.repo}/resolve/main/${def.file}`;
-        const cache = await caches.open(def.repo);
-        const res = await cache.match(url);
-        let size = res?.ok
-          ? parseInt(res.headers.get("content-length") ?? "0", 10)
-          : 0;
-        if (!size && res?.ok) {
-          const blob = await res.blob();
-          size = blob.size;
-        }
-        const cached = size > 1024;
+        const { isWllamaModelCached } = await import("@/lib/wllama");
+        const cached = await isWllamaModelCached(def, requireMmproj);
         llmDone = cached;
         if (cached) {
           llmProgress = 100;
-          llmProgressText = `${(size / 1024 / 1024).toFixed(1)} MB cached`;
+          llmProgressText = requireMmproj
+            ? "Model and vision projector cached"
+            : "Model weights cached";
           const items = await storage.getItems(["local:cached-llms"]);
           const list = (items[0]?.value as string[]) || [];
           if (!list.includes(def.id)) {
@@ -176,8 +185,10 @@
   }
 
   $effect(() => {
-    if (selectedLlmModel && !llmDownloading && !llmCleaning) {
-      checkLlmStatus();
+    const model = selectedLlmModel;
+    const needsProjector = llmVision && localVisionAvailable(model);
+    if (model && !llmDownloading && !llmCleaning) {
+      void checkLlmStatus(needsProjector);
     }
   });
 
@@ -202,6 +213,8 @@
           (stage) => {
             llmProgressText = stage;
           },
+          undefined,
+          llmVision && localVisionAvailable(def.id),
         );
         llmProgress = 100;
       } else {
@@ -272,8 +285,11 @@
       </div>
     </div>
 
-    <div class="grid grid-cols-2 gap-2.5">
-      {#each browserLlmModels as model}
+    <div
+      class="max-h-[min(48vh,420px)] overflow-y-auto overscroll-contain custom-scrollbar pr-1 -mr-1"
+    >
+      <div class="grid grid-cols-2 gap-2.5">
+        {#each browserLlmModels as model}
         {@const blocked = blockedByFeature(model.id)}
         {@const shownSize = model.weightMb >= 1024
           ? `~${(model.weightMb / 1024).toFixed(1)} GB`
@@ -310,10 +326,13 @@
             {model.desc}
           </p>
           <p class="text-[10px] text-[var(--text-dim)] font-mono mt-1">
-            {shownSize} download{blocked ? " · GPU lacks shader-f16" : ""}
+            {shownSize} download{model.vision
+              ? ` · +${Math.round((model.mmprojBytes ?? 0) / 1024 / 1024)} MB projector`
+              : ""}{blocked ? " · GPU lacks shader-f16" : ""}
           </p>
         </button>
-      {/each}
+        {/each}
+      </div>
     </div>
 
     {#if llmCleaning}

@@ -1,6 +1,17 @@
-import type { Wllama } from "@wllama/wllama";
-import { DefaultConfig, llmModelDef, type LlmModelDef } from "./configs";
-import { buildSiteRulePrompts, buildTranslationPrompts } from "./prompts";
+import type { ChatCompletionMessage, Wllama } from "@wllama/wllama";
+import {
+  DefaultConfig,
+  llmModelDef,
+  localVisionAvailable,
+  type LlmModelDef,
+} from "./configs";
+import {
+  buildSiteRulePrompts,
+  buildTranslationPrompts,
+  buildVisionTranslationPrompts,
+} from "./prompts";
+import { batchCrops, VISION_BATCH_LOCAL } from "./vision/crops";
+import { mergeVisionResults, type VisionBatchResult } from "./vision/merge";
 import {
   attachDiagnostics,
   clipRawResponse,
@@ -16,25 +27,52 @@ import {
   keepBetterTranslation,
   untranslatedCorrectionPrompt,
 } from "./server/correction";
-import { fetchAndCacheWithProgress } from "./utils";
-// Bundled at build time (8.4MB .wasm asset, not .js — outside the AMO
+import {
+  fetchAndCacheWithProgress,
+  streamArtifactToCache,
+} from "./utils";
+// Bundled at build time (~10 MB .wasm asset, not .js — outside the AMO
 // 2MB-per-.js rule). Never the CDN variant (remote code is rejected).
-import wllamaWasmUrl from "@wllama/wllama/src/wasm/wllama.wasm?url";
-
-// Dynamic-only, same as webllm.ts: keeps the engine out of initial chunks.
-const loadWllama = () => import("@wllama/wllama");
+//
+// Dynamic so unit tests can import this module's release/bookkeeping seams
+// without Vite's `?url` asset plugin (Bun cannot resolve it). The bundler still
+// emits the wasm asset and resolves the URL when the engine actually starts.
+const loadWllama = async () => {
+  const [{ Wllama: WllamaClass, LoggerWithoutDebug }, wasm] =
+    await Promise.all([
+      import("@wllama/wllama"),
+      import("@wllama/wllama/esm/wasm/wllama.wasm?url"),
+    ]);
+  return { WllamaClass, LoggerWithoutDebug, wasmUrl: wasm.default };
+};
 
 let wllama: Wllama | null = null;
 let loadedModelId: string | null = null;
+/** Whether the resident engine was loaded with its multimodal projector. */
+let loadedWithVision = false;
 
-export function ggufUrl(def: LlmModelDef): string {
-  return `https://huggingface.co/${def.repo}/resolve/main/${def.file}`;
+function hfResolveUrl(repo: string, file: string): string {
+  return `https://huggingface.co/${repo}/resolve/main/${file}`;
 }
 
-async function cachedGgufBlob(def: LlmModelDef): Promise<Blob | null> {
+export function ggufUrl(def: LlmModelDef): string {
+  return hfResolveUrl(def.repo as string, def.file as string);
+}
+
+/**
+ * Projector URL, or null for a text-only row. The projector normally lives in
+ * the same repo, but `mmprojRepo` keeps the door open for split repos; both
+ * files still land in the model's `def.repo` CacheStorage bucket.
+ */
+export function mmprojUrl(def: LlmModelDef): string | null {
+  if (!def.mmprojFile) return null;
+  return hfResolveUrl(def.mmprojRepo ?? (def.repo as string), def.mmprojFile);
+}
+
+async function cachedBlob(repo: string, url: string): Promise<Blob | null> {
   try {
-    const cache = await caches.open(def.repo as string);
-    const res = await cache.match(ggufUrl(def));
+    const cache = await caches.open(repo);
+    const res = await cache.match(url);
     if (!res || !res.ok) return null;
     const blob = await res.blob();
     return blob.size > 1024 ? blob : null;
@@ -43,28 +81,47 @@ async function cachedGgufBlob(def: LlmModelDef): Promise<Blob | null> {
   }
 }
 
+async function cachedGgufBlob(def: LlmModelDef): Promise<Blob | null> {
+  return cachedBlob(def.repo as string, ggufUrl(def));
+}
+
+async function cachedMmprojBlob(def: LlmModelDef): Promise<Blob | null> {
+  const url = mmprojUrl(def);
+  return url ? cachedBlob(def.repo as string, url) : null;
+}
+
 /**
- * Lightweight GGUF presence check for cache-status probes. Uses the stored
- * content-length header instead of reading the body: a multi-GB blob()
- * can stall the check.
+ * Lightweight cache probe for cache-status checks. Uses the stored
+ * content-length header instead of reading the body: a multi-GB blob() can
+ * stall the check. With `requireMmproj`, the vision projector must be present
+ * too, so the setup row only reads "cached" when a vision run can start.
  */
-export async function isWllamaModelCached(def: LlmModelDef): Promise<boolean> {
-  try {
-    if (!def.repo || !def.file) return false;
-    const cache = await caches.open(def.repo);
-    const res = await cache.match(ggufUrl(def));
-    if (!res || !res.ok) return false;
-    const size = parseInt(res.headers.get("content-length") ?? "0", 10);
-    if (size > 1024) return true;
-    // No content-length stored (older entries) — fall back to blob size.
-    if (!res.headers.get("content-length")) {
-      const blob = await res.blob();
-      return blob.size > 1024;
+export async function isWllamaModelCached(
+  def: LlmModelDef,
+  requireMmproj = false,
+): Promise<boolean> {
+  const has = async (url: string | null): Promise<boolean> => {
+    if (!url) return false;
+    try {
+      const cache = await caches.open(def.repo as string);
+      const res = await cache.match(url);
+      if (!res || !res.ok) return false;
+      const size = parseInt(res.headers.get("content-length") ?? "0", 10);
+      if (size > 1024) return true;
+      // No content-length stored (older entries) — fall back to blob size.
+      if (!res.headers.get("content-length")) {
+        const blob = await res.blob();
+        return blob.size > 1024;
+      }
+      return false;
+    } catch {
+      return false;
     }
-    return false;
-  } catch {
-    return false;
-  }
+  };
+  if (!def.repo || !def.file) return false;
+  if (!(await has(ggufUrl(def)))) return false;
+  if (requireMmproj && !(await has(mmprojUrl(def)))) return false;
+  return true;
 }
 
 /** Load can stall silently (blocked worker, slow ingest) — fail loudly instead. */
@@ -75,9 +132,20 @@ async function ensureWllama(
   onProgress?: (loaded: number, total: number) => void,
   onStage?: (text: string) => void,
   signal?: AbortSignal,
+  vision = false,
 ): Promise<Wllama> {
-  if (wllama && loadedModelId === def.id && wllama.isModelLoaded()) {
+  if (
+    wllama &&
+    loadedModelId === def.id &&
+    loadedWithVision === vision &&
+    wllama.isModelLoaded()
+  ) {
     return wllama;
+  }
+  if (vision && (!def.vision || !def.mmprojFile)) {
+    throw new Error(
+      "Selected Local model cannot read images. Choose a vision-capable model or turn off “Enable Vision Mode”.",
+    );
   }
   if (wllama) {
     try {
@@ -87,36 +155,79 @@ async function ensureWllama(
     }
     wllama = null;
     loadedModelId = null;
+    loadedWithVision = false;
   }
   onStage?.("Starting runtime…");
   const createInstance = async () => {
-    const { Wllama: WllamaClass, LoggerWithoutDebug } = await loadWllama();
-    return new WllamaClass({ default: wllamaWasmUrl }, {
+    const { WllamaClass, LoggerWithoutDebug, wasmUrl } = await loadWllama();
+    return new WllamaClass({ default: wasmUrl }, {
       logger: LoggerWithoutDebug,
       suppressNativeLog: true,
     });
   };
   let instance = await createInstance();
 
+  // Aggregate progress across the weights and the optional projector so the
+  // setup button reports one download, not two disconnected bars.
+  const expectedModelBytes =
+    def.bytes ?? Math.round((def.weightMb ?? 0) * 1024 * 1024);
+  const expectedMmprojBytes =
+    vision && def.mmprojFile ? (def.mmprojBytes ?? 0) : 0;
+  const grandTotal = expectedModelBytes + expectedMmprojBytes;
+  const report =
+    (base: number, fallbackTotal: number) =>
+    (loaded: number, total: number) => {
+      if (!onProgress) return;
+      const totalForFile = total > 0 ? total : fallbackTotal;
+      onProgress(
+        base + loaded,
+        grandTotal > 0 ? grandTotal : base + totalForFile,
+      );
+    };
+
   onStage?.("Reading cached model…");
-  let blob = await cachedGgufBlob(def);
-  if (!blob) {
+  let modelBlob = await cachedGgufBlob(def);
+  if (!modelBlob) {
     await fetchAndCacheWithProgress(
       def.repo as string,
       def.file as string,
-      onProgress,
+      report(0, expectedModelBytes),
       { signal },
     );
-    blob = await cachedGgufBlob(def);
-    if (!blob) throw new Error("GGUF download produced no cached file");
+    modelBlob = await cachedGgufBlob(def);
+    if (!modelBlob) throw new Error("GGUF download produced no cached file");
   }
 
-  onStage?.("Loading weights into memory — first run takes minutes…");
+  let mmprojBlob: Blob | null = null;
+  if (vision) {
+    onStage?.("Reading cached vision projector…");
+    mmprojBlob = await cachedMmprojBlob(def);
+    if (!mmprojBlob) {
+      const url = mmprojUrl(def);
+      if (!url) throw new Error("Vision projector URL is missing");
+      onStage?.("Downloading vision projector…");
+      await streamArtifactToCache(url, def.repo as string, {
+        signal,
+        onProgress: report(modelBlob.size, expectedMmprojBytes),
+      });
+      mmprojBlob = await cachedMmprojBlob(def);
+      if (!mmprojBlob) {
+        throw new Error("Vision projector download produced no cached file");
+      }
+    }
+  }
+
+  onStage?.(
+    vision
+      ? "Loading weights and vision projector into memory — first run takes minutes…"
+      : "Loading weights into memory — first run takes minutes…",
+  );
   // ponytail: n_ctx 4096 keeps 4B GGUF KV cache within 32-bit wasm memory limits; raise if translation prompts exceed 1500 tokens
   const params = { n_ctx: 4096 };
+  const blobs = mmprojBlob ? [modelBlob, mmprojBlob] : [modelBlob];
   const load = (async () => {
     try {
-      await instance.loadModel([blob], { ...params, n_gpu_layers: 999999 });
+      await instance.loadModel(blobs, { ...params, n_gpu_layers: 999999 });
     } catch (err) {
       // WebGPU-by-default builds can fail where WebGPU is unavailable or
       // blocked: retry pure CPU on a fresh instance before giving up.
@@ -126,7 +237,7 @@ async function ensureWllama(
           await instance.exit();
         } catch {}
         instance = await createInstance();
-        await instance.loadModel([blob], { ...params, n_gpu_layers: 0 });
+        await instance.loadModel(blobs, { ...params, n_gpu_layers: 0 });
       } else {
         throw err;
       }
@@ -146,6 +257,21 @@ async function ensureWllama(
   });
   try {
     await Promise.race([load, timeout]);
+    if (vision) {
+      // A text-only load would silently ignore the second blob; fail here
+      // instead of sending crops to a model that cannot see them.
+      let hasImages = false;
+      try {
+        hasImages = instance.supportInputModality("image");
+      } catch {
+        hasImages = false;
+      }
+      if (!hasImages) {
+        throw new Error(
+          "The downloaded GGUF or vision projector does not expose image input. Re-download the model and its projector.",
+        );
+      }
+    }
   } catch (err) {
     try {
       await instance.exit();
@@ -156,6 +282,7 @@ async function ensureWllama(
   }
   wllama = instance;
   loadedModelId = def.id;
+  loadedWithVision = vision;
   return instance;
 }
 
@@ -165,8 +292,9 @@ export async function downloadWllamaModel(
   onProgress?: (loaded: number, total: number) => void,
   onStage?: (text: string) => void,
   signal?: AbortSignal,
+  vision = false,
 ): Promise<void> {
-  await ensureWllama(def, onProgress, onStage, signal);
+  await ensureWllama(def, onProgress, onStage, signal, vision);
 }
 
 export async function resetWllama(): Promise<void> {
@@ -178,6 +306,7 @@ export async function resetWllama(): Promise<void> {
     }
     wllama = null;
     loadedModelId = null;
+    loadedWithVision = false;
   }
 }
 
@@ -232,8 +361,10 @@ export async function deleteWllamaCache(def: LlmModelDef): Promise<void> {
   try {
     const cache = await caches.open(def.repo as string);
     await cache.delete(ggufUrl(def));
+    const projector = mmprojUrl(def);
+    if (projector) await cache.delete(projector);
   } catch {
-    // cache already gone — nothing to do
+    // cache already gone - nothing to do
   }
 }
 
@@ -297,13 +428,29 @@ async function runWllamaModel(
   def: LlmModelDef,
   temperature = DefaultConfig.llmTemperature,
   signal?: AbortSignal,
+  images?: ArrayBuffer[],
 ) {
   if (signal?.aborted) throw abortError(signal);
-  const instance = await ensureWllama(def, undefined, undefined, signal);
-  const messages = [
+  const vision = !!images && images.length > 0;
+  const instance = await ensureWllama(
+    def,
+    undefined,
+    undefined,
+    signal,
+    vision,
+  );
+  const messages: ChatCompletionMessage[] = [
     { role: "system", content: systemPrompt },
-    { role: "user", content: userPrompt },
-  ] as { role: "system" | "user" | "assistant"; content: string }[];
+    vision
+      ? {
+          role: "user",
+          content: [
+            { type: "text", text: userPrompt },
+            ...images.map((data) => ({ type: "image" as const, data })),
+          ],
+        }
+      : { role: "user", content: userPrompt },
+  ];
 
   // Disable Qwen thinking mode when the template supports it; harmless otherwise.
   let chat_template_kwargs: Record<string, unknown> | undefined;
@@ -606,6 +753,166 @@ async function correctUntranslatedWllama(
     );
     return first;
   }
+}
+
+/**
+ * Translate a page from per-box crops with a wllama VLM. Mirrors the WebLLM
+ * vision path's one correction retry per batch but skips the text echo check:
+ * the model's own transcript is the source, and a partial page must fail
+ * rather than shift text into the wrong bubble.
+ */
+export async function translateWithWllamaVision(
+  crops: string[],
+  targetLang: string,
+  sourceLang: string,
+  seriesContext?: SeriesContext,
+  model = DefaultConfig.llmModels[0].id,
+  temperature = DefaultConfig.llmTemperature,
+  detectedLabel?: string | null,
+  signal?: AbortSignal,
+): Promise<TranslateResult & { sourceTexts: string[] }> {
+  // Registered around the whole page so a release requested mid-page waits for
+  // every batch instead of unloading the engine between them (LMT-029).
+  return withLocalLlmJob(() =>
+    translateWithWllamaVisionUncounted(
+      crops,
+      targetLang,
+      sourceLang,
+      seriesContext,
+      model,
+      temperature,
+      detectedLabel,
+      signal,
+    ),
+  );
+}
+
+async function translateWithWllamaVisionUncounted(
+  crops: string[],
+  targetLang: string,
+  sourceLang: string,
+  seriesContext?: SeriesContext,
+  model = DefaultConfig.llmModels[0].id,
+  temperature = DefaultConfig.llmTemperature,
+  detectedLabel?: string | null,
+  signal?: AbortSignal,
+): Promise<TranslateResult & { sourceTexts: string[] }> {
+  signal?.throwIfAborted();
+  if (!crops.length) return { translations: [], sourceTexts: [] };
+
+  const def = llmModelDef(model);
+  if (!localVisionAvailable(def.id)) {
+    throw new Error(
+      "Selected Local model cannot read images. Choose a vision-capable model or turn off “Enable Vision Mode”.",
+    );
+  }
+
+  const batches = batchCrops(crops, VISION_BATCH_LOCAL);
+  const batchResults: VisionBatchResult[] = [];
+
+  for (let i = 0; i < batches.length; i++) {
+    signal?.throwIfAborted();
+    const batch = batches[i];
+    const { systemPrompt, userPrompt, schema } =
+      buildVisionTranslationPrompts({
+        batchSize: batch.count,
+        boxIndexes: range(batch.start, batch.start + batch.count),
+        targetLang,
+        sourceLang,
+        seriesContext,
+        detectedLabel,
+        includeContext: i === 0,
+      });
+    const images = batch.images.map(dataUrlToArrayBuffer);
+
+    const calls: LlmRunInfo[] = [];
+    let raw: unknown;
+    try {
+      const first = await runWllamaModel(
+        systemPrompt,
+        userPrompt,
+        JSON.stringify(schema),
+        def,
+        temperature,
+        signal,
+        images,
+      );
+      calls.push(first.info);
+      raw = first.data;
+    } catch (error) {
+      throw attachDiagnostics(error, mergeRunInfo(calls));
+    }
+
+    let validated: ValidatedTranslation;
+    try {
+      validated = validateTranslationResult(raw, batch.count, {
+        // Deliberately omit `sourceTexts`: use the model's own transcript.
+        sourceLang,
+        targetLang,
+        run: mergeRunInfo(calls),
+      });
+    } catch (error) {
+      if (!isTranslationValidationError(error)) throw error;
+
+      console.warn(
+        `[wllama] vision batch ${i + 1}/${batches.length} failed (${error.code}): ${error.message} — requesting correction`,
+      );
+      try {
+        const corrected = await runWllamaModel(
+          systemPrompt,
+          `${userPrompt}\n\nCORRECTION: ${error.message}\nReturn the full corrected JSON now.`,
+          JSON.stringify(schema),
+          def,
+          temperature,
+          signal,
+          images,
+        );
+        calls.push(corrected.info);
+        validated = validateTranslationResult(corrected.data, batch.count, {
+          sourceLang,
+          targetLang,
+          run: mergeRunInfo(calls),
+        });
+      } catch (retryError) {
+        throw attachDiagnostics(retryError, mergeRunInfo(calls));
+      }
+    }
+
+    batchResults.push({
+      ...validated,
+      start: batch.start,
+      count: batch.count,
+    });
+  }
+
+  return mergeVisionResults(batchResults, crops.length);
+}
+
+function range(start: number, end: number): number[] {
+  const values: number[] = [];
+  for (let i = start; i < end; i++) values.push(i);
+  return values;
+}
+
+/**
+ * Canvas crops are base64 JPEG data URLs. wllama wants raw bytes, so decode
+ * locally rather than round-tripping through `fetch("data:…")`.
+ */
+function dataUrlToArrayBuffer(dataUrl: string): ArrayBuffer {
+  const comma = dataUrl.indexOf(",");
+  if (comma < 0) throw new Error("Invalid crop data URL");
+  const header = dataUrl.slice(0, comma);
+  const payload = dataUrl.slice(comma + 1);
+  if (!header.includes(";base64")) {
+    return new TextEncoder().encode(decodeURIComponent(payload))
+      .buffer as ArrayBuffer;
+  }
+  const binary = atob(payload);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer as ArrayBuffer;
 }
 
 export async function makeSiteRuleWithWllama(

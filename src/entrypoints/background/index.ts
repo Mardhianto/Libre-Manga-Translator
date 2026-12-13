@@ -4,6 +4,7 @@ import { checkArtifactUpdate, forceRefreshArtifact } from "@/lib/models/updates"
 import { checkAppVersionUpdate } from "@/lib/app-version";
 import { detectHardware, ensureFirefoxInferencePage, ensureOffscreen, hasOffscreenApi } from "./utils";
 import { DefaultConfig, SUPPORTED_LANG_GROUPS, normalizeDetectionModel, resolveLangGroup } from "@/lib/configs";
+import { inpaintModelSpec } from "@/lib/inpaint/models";
 import { UNKNOWN_DETECTION_MODEL_MESSAGE } from "@/lib/detections/main";
 import { testServerConnection } from "@/lib/server/main";
 import { createAsyncResponder, keepAliveWhile, withTimeout } from "./messaging";
@@ -621,7 +622,10 @@ export default defineBackground(() => {
               // also unloads it) instead of a raw cache file.
               let llmModelId: string | null = null;
 
-              if (url.includes("lama-manga") || cacheName.includes("lama-manga")) {
+              if (url.includes("aot-inpainting") || url.endsWith("/aot.onnx")) {
+                category = "Inpaint";
+                name = "AOT-GAN Redraw Model (aot.onnx)";
+              } else if (url.includes("lama-manga") || cacheName.includes("lama-manga")) {
                 category = "Inpaint";
                 name = "LaMa Redraw Model (lama-manga-dynamic.onnx)";
               } else if (url.includes("comictextdetector")) {
@@ -648,9 +652,18 @@ export default defineBackground(() => {
               } else if (url.endsWith(".gguf")) {
                 // wllama on-device LLM (Firefox build): real blob size is
                 // already measured above; match the configured GGUF model
-                // for a friendly label.
-                const ggufDef = (DefaultConfig.llmModels as { id: string; label: string; file?: string }[]).find(
-                  (m) => m.file && url.endsWith(`/${m.file}`),
+                // (weights or its multimodal projector) for a friendly label.
+                const ggufDef = (
+                  DefaultConfig.llmModels as {
+                    id: string;
+                    label: string;
+                    file?: string;
+                    mmprojFile?: string;
+                  }[]
+                ).find(
+                  (m) =>
+                    (m.file && url.endsWith(`/${m.file}`)) ||
+                    (m.mmprojFile && url.endsWith(`/${m.mmprojFile}`)),
                 );
                 category = "LLM";
                 name = ggufDef
@@ -659,8 +672,22 @@ export default defineBackground(() => {
                 llmModelId = ggufDef?.id ?? null;
               }
 
+              // A VLM ships weights + projector as two files. Report them as
+              // one row so the storage manager shows (and deletes) the model,
+              // not a stray "mmproj" entry.
+              const entryId = llmModelId
+                ? `llm::${llmModelId}`
+                : `${cacheName}::${url}`;
+              if (llmModelId) {
+                const merged = results.find((r) => r.id === entryId);
+                if (merged) {
+                  merged.size += size;
+                  continue;
+                }
+              }
+
               results.push({
-                id: llmModelId ? `llm::${llmModelId}` : `${cacheName}::${url}`,
+                id: entryId,
                 name,
                 category,
                 size,
@@ -927,7 +954,8 @@ export default defineBackground(() => {
           // Fallback: direct background download (CacheStorage accessible here)
           const { type, data } = prefetch;
           if (type === "inpaint") {
-            await downloadArtifactHF(DefaultConfig.lamaRepo, DefaultConfig.lamaModelPath, true);
+            const spec = inpaintModelSpec(data);
+            await downloadArtifactHF(spec.repo, spec.path, true);
           } else if (type === "ocr") {
             if (data === "manga-ocr") {
               await Promise.all([
@@ -1077,11 +1105,8 @@ export default defineBackground(() => {
 
       const runPrefetch = async () => {
         if (type === "inpaint") {
-          await downloadArtifactHF(
-            DefaultConfig.lamaRepo,
-            DefaultConfig.lamaModelPath,
-            true,
-          );
+          const spec = inpaintModelSpec(data);
+          await downloadArtifactHF(spec.repo, spec.path, true);
         } else if (type === "ocr") {
           if (data === "manga-ocr") {
             await Promise.all([

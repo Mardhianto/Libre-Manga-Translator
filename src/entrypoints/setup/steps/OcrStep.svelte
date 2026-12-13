@@ -9,6 +9,7 @@
     Play,
     Pause,
     Square,
+    Info,
   } from "lucide-svelte";
   import { DefaultConfig } from "@/lib/configs";
   import { env } from "@/lib/env";
@@ -25,10 +26,13 @@
 
   let {
     selectedOcrEngine = $bindable(DefaultConfig.ocrEngine),
+    vision = false,
     onBack,
     onNext,
   }: {
     selectedOcrEngine?: string;
+    /** True when the active backend reads image crops instead of OCR text. */
+    vision?: boolean;
     onBack: () => void;
     onNext: () => void;
   } = $props();
@@ -205,6 +209,19 @@
       Select the on-device optical character recognition engine.
     </p>
   </div>
+
+  {#if vision}
+    <div
+      class="flex gap-1.5 p-3 bg-[var(--bg-void)] border border-[var(--accent-amber)]/30 rounded-xl text-[var(--text-muted)] text-[11px] leading-snug"
+    >
+      <Info size={13} class="shrink-0 mt-0.5 text-[var(--accent-amber)]" />
+      <p>
+        "Enable Vision Mode" is on, so OCR and the language gate are
+        skipped. You can still pick and cache an engine here for when you turn
+        it off.
+      </p>
+    </div>
+  {/if}
 
   <!-- 4 Stacked OCR Cards -->
   <div class="space-y-2.5">

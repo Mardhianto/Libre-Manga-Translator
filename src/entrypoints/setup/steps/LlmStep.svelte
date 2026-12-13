@@ -10,10 +10,13 @@
     Square,
     Pause,
     Play,
+    Check,
   } from "lucide-svelte";
   import {
+    DefaultConfig,
     defaultLlmModelId,
     llmModelDef,
+    localVisionAvailable,
     visibleLlmModels,
   } from "@/lib/configs";
   import { checkWebGPUFeature } from "@/lib/hardware";
@@ -23,15 +26,31 @@
 
   let {
     selectedLlmModel = $bindable(defaultLlmModelId()),
+    llmVision = $bindable(DefaultConfig.llmVision),
     onBack,
     onNext,
   }: {
     selectedLlmModel?: string;
+    llmVision?: boolean;
     onBack: () => void;
     onNext: () => void;
   } = $props();
 
-  const browserLlmModels = visibleLlmModels();
+  // A VLM row is selectable only when this build can actually run its vision
+  // path; WebLLM VLM rows stay hidden while LOCAL_VISION_ENABLED is off.
+  const browserLlmModels = visibleLlmModels().filter(
+    (m) => m.vision !== true || localVisionAvailable(m.id),
+  );
+
+  let selectedDef = $derived(llmModelDef(selectedLlmModel));
+  let visionCapable = $derived(
+    selectedDef.vision === true && localVisionAvailable(selectedDef.id),
+  );
+
+  // Switching to a text-only model must not leave a stale vision flag on.
+  $effect(() => {
+    if (!visionCapable && llmVision) llmVision = false;
+  });
   let llmDownloading = $state(false);
   let llmPaused = $state(false);
   let llmProgress = $state(0);
@@ -55,27 +74,20 @@
     );
   }
 
-  async function checkLlmStatus(): Promise<boolean> {
+  async function checkLlmStatus(requireMmproj = false): Promise<boolean> {
     llmError = null;
     const def = llmModelDef(selectedLlmModel);
     if (def.engine === "wllama" && import.meta.env.FIREFOX) {
       if (!def.repo || !def.file) return false;
       try {
-        const url = `https://huggingface.co/${def.repo}/resolve/main/${def.file}`;
-        const cache = await caches.open(def.repo);
-        const res = await cache.match(url);
-        let size = res?.ok
-          ? parseInt(res.headers.get("content-length") ?? "0", 10)
-          : 0;
-        if (!size && res?.ok) {
-          const blob = await res.blob();
-          size = blob.size;
-        }
-        const cached = size > 1024;
+        const { isWllamaModelCached } = await import("@/lib/wllama");
+        const cached = await isWllamaModelCached(def, requireMmproj);
         llmDone = cached;
         if (cached) {
           llmProgress = 100;
-          llmProgressText = `${(size / 1024 / 1024).toFixed(1)} MB cached`;
+          llmProgressText = requireMmproj
+            ? "Model and vision projector cached"
+            : "Model weights cached";
           const items = await storage.getItems(["local:cached-llms"]);
           const list = (items[0]?.value as string[]) || [];
           if (!list.includes(def.id)) {
@@ -97,8 +109,10 @@
   }
 
   $effect(() => {
-    if (selectedLlmModel && !llmDownloading) {
-      checkLlmStatus();
+    const model = selectedLlmModel;
+    const needsProjector = llmVision && visionCapable;
+    if (model && !llmDownloading) {
+      void checkLlmStatus(needsProjector);
     }
   });
 
@@ -138,6 +152,7 @@
             llmProgressText = stage;
           },
           abortController.signal,
+          llmVision && visionCapable,
         );
         llmProgress = 100;
       } else {
@@ -219,6 +234,12 @@
     // Clear cached chunks for wllama
     if (def?.engine === "wllama" && def.repo && def.file) {
       clearPartialDownload(def.repo, def.file);
+      if (def.mmprojFile) {
+        clearPartialDownload(
+          def.mmprojRepo ?? def.repo,
+          def.mmprojFile,
+        );
+      }
     }
 
     llmDownloading = false;
@@ -241,9 +262,12 @@
     </p>
   </div>
 
-  <!-- Model selection grid -->
-  <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-    {#each browserLlmModels as model}
+  <!-- Model selection grid: scrolls so every row stays reachable -->
+  <div
+    class="max-h-[min(48vh,420px)] overflow-y-auto overscroll-contain custom-scrollbar pr-1 -mr-1"
+  >
+    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+      {#each browserLlmModels as model}
       {@const blocked = blockedByFeature(model.id)}
       {@const shownSize = model.weightMb >= 1024
         ? `~${(model.weightMb / 1024).toFixed(1)} GB`
@@ -278,11 +302,50 @@
           {model.desc}
         </p>
         <p class="text-[10px] text-[var(--text-dim)] font-mono mt-1">
-          {shownSize} download{blocked ? " · GPU lacks shader-f16" : ""}
+          {shownSize} download{model.vision
+            ? ` · +${Math.round((model.mmprojBytes ?? 0) / 1024 / 1024)} MB vision projector`
+            : ""}{blocked ? " · GPU lacks shader-f16" : ""}
         </p>
       </button>
-    {/each}
+      {/each}
+    </div>
   </div>
+
+  <!-- Local vision is a wllama-only feature: WebLLM VLM rows stay disabled. -->
+  <label
+    class="flex items-start gap-3 p-3 rounded-xl border border-[var(--border-line)] bg-[var(--bg-void)] transition-colors {visionCapable
+      ? 'cursor-pointer hover:border-[var(--border-line)]/80'
+      : 'opacity-60 cursor-not-allowed'}"
+  >
+    <input
+      type="checkbox"
+      bind:checked={llmVision}
+      disabled={!visionCapable || llmDownloading}
+      class="peer sr-only"
+    />
+    <span
+      class="mt-0.5 h-4 w-4 shrink-0 rounded-[4px] border border-[var(--border-line)] bg-[var(--surface-panel)] peer-checked:bg-[var(--accent-cyan)] peer-checked:border-[var(--accent-cyan)] transition-all flex items-center justify-center"
+    >
+      <Check
+        size={11}
+        class="text-[#05040b] scale-0 peer-checked:scale-100 transition-transform stroke-[3]"
+      />
+    </span>
+    <span>
+      <span class="text-xs font-medium text-[var(--text-primary)]">
+        Enable Vision Mode
+      </span>
+      <span class="block text-[10px] text-[var(--text-dim)] font-normal leading-snug mt-0.5">
+        {#if visionCapable}
+          Reads page crops directly instead of OCR text. Downloads the
+          {Math.round((selectedDef.mmprojBytes ?? 0) / 1024 / 1024)} MB
+          multimodal projector.
+        {:else}
+          Select a vision-capable GGUF model to enable this.
+        {/if}
+      </span>
+    </span>
+  </label>
 
   {#if !llmDone}
     <button

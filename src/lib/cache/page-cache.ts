@@ -1,4 +1,13 @@
-import { DefaultConfig, normalizeDetectionModel } from "../configs";
+import {
+  DefaultConfig,
+  localVisionAvailable,
+  normalizeDetectionModel,
+  normalizeLlmModel,
+} from "../configs";
+import {
+  normalizeInpaintMethod,
+  normalizeInpaintModel,
+} from "../inpaint/types";
 import { PROMPT_VERSION } from "../prompts";
 
 export { PROMPT_VERSION };
@@ -20,7 +29,14 @@ export function buildFingerprint(
       ? (cfg["local:server-model"] ?? DefaultConfig.serverModel)
       : currentMode === "gemini"
         ? (cfg["sync:gemini-model"] ?? DefaultConfig.geminiModels[4].id)
-        : (cfg["sync:llm-model"] ?? DefaultConfig.llmModels[0].id);
+        : normalizeLlmModel(cfg["sync:llm-model"]);
+  const vision =
+    currentMode === "gemini"
+      ? true
+      : currentMode === "api"
+        ? (cfg["local:server-vision"] ?? DefaultConfig.serverVision)
+        : Boolean(cfg["sync:llm-vision"] ?? DefaultConfig.llmVision) &&
+          localVisionAvailable(String(llmModel));
 
   return {
     sourceLang: cfg["sync:source-lang"] ?? DefaultConfig.sourceLang,
@@ -39,6 +55,13 @@ export function buildFingerprint(
         ? cfg["sync:llm-temperature"]
         : DefaultConfig.llmTemperature,
     promptVersion: PROMPT_VERSION,
+    vision: Boolean(vision),
+    inpaintMethod: normalizeInpaintMethod(
+      cfg["sync:inpaint-method"] ?? DefaultConfig.inpaintMethod,
+    ),
+    inpaintModel: normalizeInpaintModel(
+      cfg["sync:inpaint-model"] ?? DefaultConfig.inpaintModel,
+    ),
   };
 }
 
@@ -62,6 +85,10 @@ export async function readCurrentFingerprint(
     "sync:llm-temperature",
     "local:server-model",
     "sync:gemini-model",
+    "sync:llm-vision",
+    "local:server-vision",
+    "sync:inpaint-method",
+    "sync:inpaint-model",
   ]);
   const cfg = Object.fromEntries(items.map((i: any) => [i.key, i.value]));
   return buildFingerprint(cfg);
@@ -88,7 +115,13 @@ export function isCacheValid(
     fp.detectionModel === current.detectionModel &&
     fp.llmModel === current.llmModel &&
     fp.temperature === current.temperature &&
-    fp.promptVersion === current.promptVersion
+    fp.promptVersion === current.promptVersion &&
+    fp.vision === current.vision &&
+    // Legacy entries predate these fields; both defaults match how they ran.
+    normalizeInpaintMethod(fp.inpaintMethod) ===
+      normalizeInpaintMethod(current.inpaintMethod) &&
+    normalizeInpaintModel(fp.inpaintModel) ===
+      normalizeInpaintModel(current.inpaintModel)
   );
 }
 

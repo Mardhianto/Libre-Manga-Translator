@@ -2,6 +2,8 @@
   import {
     DefaultConfig,
     defaultLlmModelId,
+    llmModelDef,
+    localVisionAvailable,
     visibleLlmModels,
   } from "@/lib/configs";
   import { openSetupTab, probeLlmsCached } from "@/lib/utils";
@@ -15,6 +17,7 @@
   import ModelSelect from "@/lib/components/ui/ModelSelect.svelte";
   import type { RowDownloadState } from "@/lib/components/ui/ModelSelect.svelte";
   import {
+    Check,
     Eye,
     EyeOff,
     LoaderCircle,
@@ -25,6 +28,8 @@
     currentMode = "webgpu",
     llmModel = $bindable(defaultLlmModelId()),
     llmTemperature = $bindable(DefaultConfig.llmTemperature),
+    llmVision = $bindable(DefaultConfig.llmVision),
+    serverVision = $bindable(DefaultConfig.serverVision),
     serverHost = $bindable(DefaultConfig.serverHost),
     serverSchema = $bindable(DefaultConfig.serverSchema),
     serverModel = $bindable(DefaultConfig.serverModel),
@@ -39,6 +44,8 @@
     currentMode?: string;
     llmModel: string;
     llmTemperature: number;
+    llmVision: boolean;
+    serverVision: boolean;
     serverHost: string;
     serverSchema: string;
     serverModel: string;
@@ -74,6 +81,15 @@
   let deletingLlmError = $state<string | null>(null);
   let showDeleteConfirm = $state(false);
   let llmProbing = $state(false);
+
+  /** Local vision is a wllama-only feature; WebLLM VLM rows stay disabled. */
+  const visionCapable = $derived(localVisionAvailable(llmModel));
+
+  // A stale flag must not survive a model switch (or a stored text-only pick):
+  // the offscreen branch fails loud, so keep the UI and the job in agreement.
+  $effect(() => {
+    if (!visionCapable && llmVision) llmVision = false;
+  });
 
   // Intersect the stored list with real local-LLM weight presence.
   // The stored list is stale-prone (written once at setup download);
@@ -234,7 +250,10 @@
                 // Keep the current pick visible so the dropdown never shows
                 // "Select model" for a saved value the user cannot see.
                 m.id === llmModel ||
-                !(hasShaderF16 === false && m.requiresFeature === "shader-f16"),
+                // Hide VLM rows the active engine cannot run (WebLLM vision
+                // stays disabled), while wllama VLM rows remain selectable.
+                ((m.vision !== true || localVisionAvailable(m.id)) &&
+                  !(hasShaderF16 === false && m.requiresFeature === "shader-f16")),
             )
             .map((m) => {
               const lacksF16 = hasShaderF16 === false && m.requiresFeature === "shader-f16";
@@ -303,6 +322,43 @@
 
       {#if deletingLlmError}
         <p class="text-[10px] text-rose-400 mt-1">{deletingLlmError}</p>
+      {/if}
+
+      {#if llmModelDef(llmModel).vision === true}
+        <label
+          class="flex items-start gap-3 p-2.5 rounded-lg border border-[var(--border-line)] bg-[var(--bg-void)] transition-colors {visionCapable
+            ? 'cursor-pointer hover:border-[var(--border-line)]/80'
+            : 'opacity-60 cursor-not-allowed'}"
+        >
+          <input
+            type="checkbox"
+            bind:checked={llmVision}
+            disabled={!visionCapable}
+            class="peer sr-only"
+          />
+          <span
+            class="mt-0.5 h-4 w-4 shrink-0 rounded-[4px] border border-[var(--border-line)] bg-[var(--surface-panel)] peer-checked:bg-[var(--accent-cyan)] peer-checked:border-[var(--accent-cyan)] transition-all flex items-center justify-center"
+          >
+            <Check
+              size={11}
+              class="text-[#05040b] scale-0 peer-checked:scale-100 transition-transform stroke-[3]"
+            />
+          </span>
+          <span>
+            <span class="text-xs font-medium text-[var(--text-primary)]">
+              Enable Vision Mode
+            </span>
+            <span class="block text-[10px] text-[var(--text-dim)] font-normal leading-snug mt-0.5">
+              Reads bubble crops directly with the local VLM instead of OCR
+              text. OCR and the language gate are skipped.
+              {#if llmModelDef(llmModel).mmprojFile}
+                Adds the model's vision projector
+                (~{Math.round(((llmModelDef(llmModel).mmprojBytes ?? 0) / 1024 / 1024))} MB)
+                on first use.
+              {/if}
+            </span>
+          </span>
+        </label>
       {/if}
     </div>
 
@@ -427,6 +483,33 @@
         </span>
       </div>
     </div>
+
+    <label class="flex items-start gap-2.5 cursor-pointer group select-none">
+      <div class="relative flex items-center shrink-0 mt-0.5">
+        <input
+          type="checkbox"
+          bind:checked={serverVision}
+          class="peer sr-only"
+        />
+        <div
+          class="h-4 w-4 rounded-[4px] border border-[var(--border-line)] bg-[var(--bg-void)] peer-checked:bg-[var(--accent-cyan)] peer-checked:border-[var(--accent-cyan)] transition-all flex items-center justify-center"
+        >
+          <Check
+            size={11}
+            class="text-[#05040b] scale-0 peer-checked:scale-100 transition-transform stroke-[3]"
+          />
+        </div>
+      </div>
+      <span
+        class="text-xs font-medium text-[var(--text-primary)] group-hover:text-[var(--accent-cyan)] transition-colors"
+      >
+        Enable Vision Mode
+        <span class="block text-[10px] text-[var(--text-dim)] font-normal leading-snug mt-0.5">
+          Sends bubble crops to your server instead of OCR text. Only enable if the
+          selected server model accepts image input.
+        </span>
+      </span>
+    </label>
 
     <div class="flex items-center gap-3">
       <label class="switch-cyber shrink-0">
@@ -572,6 +655,9 @@
           <option value={model.id}>{model.label}</option>
         {/each}
       </select>
+      <p class="text-[10px] text-[var(--text-dim)] leading-relaxed">
+        Gemini always reads the page image; there is no text-only path.
+      </p>
     </div>
 
     <div class="pt-2.5 border-t border-[var(--border-faint)]">

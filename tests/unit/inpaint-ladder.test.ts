@@ -12,7 +12,7 @@ import { renderDenoise } from "../../src/lib/inpaint/denoise";
 import { teleaInpaint } from "../../src/lib/inpaint/telea";
 import { regionDeclines } from "../../src/lib/inpaint/quality";
 import { planFastMethods, normalizeInpaintMethod, mergeQualityRegions } from "../../src/lib/inpaint/ladder";
-import type { LamaClusterRecord, LamaPatchResult } from "../../src/lib/inpaint/lama";
+import type { ModelClusterRecord, ModelPatchResult } from "../../src/lib/inpaint/patch-plan";
 import type { InpaintRegionResult } from "../../src/lib/inpaint/ladder";
 
 function makeImageData(
@@ -351,8 +351,8 @@ describe("Inpainting Quality path — per-cluster truth", () => {
     clusterId: number,
     indices: number[],
     ms: number,
-    outcome: LamaClusterRecord["outcome"] = "painted",
-  ): LamaClusterRecord => ({ cluster: clusterId, indices, ms, outcome });
+    outcome: ModelClusterRecord["outcome"] = "painted",
+  ): ModelClusterRecord => ({ cluster: clusterId, indices, ms, outcome });
 
   const fastRecord = (
     index: number,
@@ -364,18 +364,21 @@ describe("Inpainting Quality path — per-cluster truth", () => {
     deviation: 12.5,
     thickness: 4,
     ms: 7,
-    lamaError: null,
+    model: undefined,
+    modelError: null,
   });
 
-  const lamaResult = (
-    clusters: LamaClusterRecord[],
+  const modelResult = (
+    model: "lama" | "aot",
+    clusters: ModelClusterRecord[],
     error: string | null,
     bboxCount: number,
-  ): LamaPatchResult => {
+  ): ModelPatchResult => {
     const painted: number[] = [];
     for (const c of clusters) if (c.outcome === "painted") painted.push(...c.indices);
     const covered = new Set(painted);
     return {
+      model,
       success: error === null,
       error,
       clusters,
@@ -387,16 +390,17 @@ describe("Inpainting Quality path — per-cluster truth", () => {
   };
 
   it("reports the cluster's measured time, not a page total divided by box count", () => {
-    const lama = lamaResult([cluster(0, [0], 120), cluster(1, [1], 30)], null, 2);
-    const regions = mergeQualityRegions(lama, [], 2);
+    const patch = modelResult("lama", [cluster(0, [0], 120), cluster(1, [1], 30)], null, 2);
+    const regions = mergeQualityRegions(patch, [], 2);
 
     expect(regions.map((r) => r.ms)).toEqual([120, 30]);
     expect(regions.every((r) => r.method === "lama")).toBe(true);
+    expect(regions.every((r) => r.model === "lama")).toBe(true);
   });
 
   it("a cluster that merged two boxes gives both boxes that cluster's time and size", () => {
-    const lama = lamaResult([cluster(0, [0, 1], 200)], null, 2);
-    const regions = mergeQualityRegions(lama, [], 2);
+    const patch = modelResult("lama", [cluster(0, [0, 1], 200)], null, 2);
+    const regions = mergeQualityRegions(patch, [], 2);
 
     expect(regions.map((r) => r.method)).toEqual(["lama", "lama"]);
     expect(regions.map((r) => r.ms)).toEqual([200, 200]);
@@ -405,61 +409,63 @@ describe("Inpainting Quality path — per-cluster truth", () => {
   });
 
   it("a size-skipped cluster is NOT reported as inpainted — it carries its Fast provenance and reason", () => {
-    const lama = lamaResult(
+    const patch = modelResult(
+      "lama",
       [cluster(0, [0], 100, "painted"), cluster(1, [1], 0, "skipped-size")],
       null,
       2,
     );
-    const regions = mergeQualityRegions(lama, [fastRecord(1)], 2);
+    const regions = mergeQualityRegions(patch, [fastRecord(1)], 2);
 
     expect(regions[0].method).toBe("lama");
     expect(regions[1].method).toBe("telea");
-    expect(regions[1].lamaStage).toBe("skipped-size");
+    expect(regions[1].modelStage).toBe("skipped-size");
     // The untouched region keeps the real fit numbers instead of zeros.
     expect(regions[1].deviation).toBe(12.5);
     expect(regions[1].thickness).toBe(4);
-    expect(regions[1].lamaError).toContain("minimum size");
+    expect(regions[1].modelError).toContain("minimum size");
   });
 
   it("an aborted pass labels never-attempted regions and surfaces the model error", () => {
     // Cluster 1 threw; cluster 2 was never attempted.
-    const lama = lamaResult(
+    const patch = modelResult(
+      "aot",
       [cluster(0, [0], 90, "painted"), cluster(1, [1], 5, "failed")],
       "webgpu run() threw",
       3,
     );
     const regions = mergeQualityRegions(
-      lama,
+      patch,
       [fastRecord(1, "declined"), fastRecord(2, "fill")],
       3,
     );
 
-    expect(regions.map((r) => r.method)).toEqual(["lama", "declined", "fill"]);
-    expect(regions[1].lamaStage).toBe("failed");
-    expect(regions[2].lamaStage).toBe("not-attempted");
-    expect(regions[1].lamaError).toBe("webgpu run() threw");
-    expect(regions[2].lamaError).toBe("webgpu run() threw");
-    expect(lama.uncovered).toEqual([1, 2]);
+    expect(regions.map((r) => r.method)).toEqual(["aot", "declined", "fill"]);
+    expect(regions[1].modelStage).toBe("failed");
+    expect(regions[2].modelStage).toBe("not-attempted");
+    expect(regions[1].modelError).toBe("webgpu run() threw");
+    expect(regions[2].modelError).toBe("webgpu run() threw");
+    expect(patch.uncovered).toEqual([1, 2]);
   });
 
   it("a region no stage owns fails loudly instead of shifting every later bubble", () => {
-    const lama = lamaResult([cluster(0, [0], 50, "painted")], null, 3);
+    const patch = modelResult("lama", [cluster(0, [0], 50, "painted")], null, 3);
     // Only box 1 was handed to the Fast ladder; box 2 has no record.
-    expect(() => mergeQualityRegions(lama, [fastRecord(1)], 3)).toThrow(
+    expect(() => mergeQualityRegions(patch, [fastRecord(1)], 3)).toThrow(
       /region 2 has no owner/,
     );
   });
 
-  it("empty LaMa pass routes every region through Fast and still yields one record per box", () => {
-    const lama = lamaResult([], "LaMa session not ready", 2);
+  it("empty model pass routes every region through Fast and still yields one record per box", () => {
+    const patch = modelResult("lama", [], "LaMa session not ready", 2);
     const regions = mergeQualityRegions(
-      lama,
+      patch,
       [fastRecord(0), fastRecord(1)],
       2,
     );
 
     expect(regions.length).toBe(2);
-    expect(regions.every((r) => r.lamaStage === "not-attempted")).toBe(true);
-    expect(lama.uncovered).toEqual([0, 1]);
+    expect(regions.every((r) => r.modelStage === "not-attempted")).toBe(true);
+    expect(patch.uncovered).toEqual([0, 1]);
   });
 });

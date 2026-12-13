@@ -155,7 +155,7 @@
               ? 'text-[var(--text-primary)]'
               : 'text-[var(--text-muted)]'}"
           >
-            Connect Llama.cpp, Ollama, LM Studio, Jan or any OpenAI Compatible. OCR stays local; text only is sent.
+            Connect Llama.cpp, Ollama, LM Studio, Jan or any OpenAI Compatible. Text is sent by default; you can opt in to sending bubble crops instead.
           </p>
         </div>
       </div>
