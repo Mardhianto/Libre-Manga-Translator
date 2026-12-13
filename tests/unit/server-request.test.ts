@@ -241,6 +241,45 @@ describe("callServer response_format fallback", () => {
     expect(bodies[0].reasoning_effort).toBe("none");
   });
 
+  it("retries once with thinking disabled when the model reasons past its budget", async () => {
+    const bodies: any[] = [];
+    globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      if (bodies.length === 1) {
+        // LM Studio's shape for "reasoning used the whole answer budget".
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: "assistant",
+                  content: "",
+                  reasoning_content: "Let me think about this page...",
+                },
+                finish_reason: "length",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return lmStudioResponse({ translations: ["A"] });
+    }) as unknown as typeof fetch;
+
+    const result = await translateWithServer(
+      ["こんにちは"],
+      "English",
+      "Japanese",
+      undefined,
+      lmstudioConfig, // thinking toggle off: the retry must suppress it.
+    );
+
+    expect(result.translations).toEqual(["A"]);
+    expect(bodies).toHaveLength(2);
+    expect(bodies[0].reasoning_effort).toBeUndefined();
+    expect(bodies[1].reasoning_effort).toBe("none");
+  });
+
   it("does not downgrade on auth errors", async () => {
     let calls = 0;
     globalThis.fetch = (async () => {
@@ -1213,6 +1252,26 @@ describe("API vision input (per-box crops)", () => {
     expect(result.diagnostics?.llmCalls).toBe(2);
     // Image tokens are budgeted, not invisible.
     expect(result.diagnostics?.promptTokens).toBeGreaterThan(8 * 1024);
+  });
+
+  it("suppresses reasoning tokens even when the toggle is off", async () => {
+    const bodies: any[] = [];
+    globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      return lmStudioResponse({ translations: ["A"], sourceTexts: ["あ"] });
+    }) as unknown as typeof fetch;
+
+    await translateWithServerVision(
+      [crop(0)],
+      "English",
+      "Japanese",
+      undefined,
+      { ...lmstudioConfig, disableThinking: false },
+    );
+
+    // Vision batches use a small per-box cap; thinking would consume it and
+    // LM Studio would return reasoning without an answer.
+    expect(bodies[0].reasoning_effort).toBe("none");
   });
 
   it("converts data URLs to raw base64 for native Ollama", async () => {

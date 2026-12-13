@@ -206,11 +206,13 @@ async function requestOnce(
       const reasoning =
         message?.reasoning_content ?? message?.reasoning ?? data?.message?.reasoning;
       if (typeof reasoning === "string" && reasoning.length > 0) {
-        throw markNonRetryable(
-          new Error(
-            "Server returned reasoning text but no answer — the model is thinking, and its reasoning used the whole token budget. Turn on “Disable thinking”, or raise the context window.",
-          ),
-        );
+        const error = new Error(
+          "Server returned reasoning text but no answer — the model is thinking, and its reasoning used the whole token budget. Turn on “Disable thinking”, or raise the context window.",
+        ) as Error & { lmtReasoningOnly?: boolean };
+        // Lets the catch below retry ONCE with thinking suppressed instead of
+        // surfacing a failure the request itself can fix (LMT-033 follow-up).
+        error.lmtReasoningOnly = true;
+        throw markNonRetryable(error);
       }
       throw new Error("Empty response from server");
     }
@@ -254,6 +256,31 @@ async function requestOnce(
       throw markNonRetryable(attachDiagnostics(parseError, info));
     }
   } catch (err) {
+    // The model thought until the answer budget ran out. Resending the exact
+    // request cannot help, but the same request with reasoning suppressed can:
+    // retry once (the native Ollama schema already sends `think: false`).
+    if (
+      (err as { lmtReasoningOnly?: boolean }).lmtReasoningOnly === true &&
+      config.serverSchema !== "ollama" &&
+      !scope.disableThinking
+    ) {
+      console.warn(
+        "[server] model answered with reasoning only — retrying once with thinking disabled",
+      );
+      return requestOnce(
+        systemPrompt,
+        userPrompt,
+        config,
+        schema,
+        schemaName,
+        mode,
+        { ...scope, disableThinking: true },
+        retryCount,
+        signal,
+        images,
+      );
+    }
+
     // A field the server does not understand is not a bad request on our side:
     // drop it once and try again before falling back to another format.
     if (
@@ -580,6 +607,13 @@ export async function translateWithServerVision(
   if (!crops.length) return { translations: [], sourceTexts: [] };
   signal?.throwIfAborted();
 
+  // Vision batches have a deliberately small answer cap (`resolveOutputCap`),
+  // and a thinking model spends it on reasoning before writing the JSON — the
+  // page then sits for a minute and fails with "reasoning text but no answer".
+  // LM Studio returned six crops in ~8 s only with thinking suppressed, so
+  // image requests always skip reasoning; text mode keeps the user's setting.
+  const visionConfig: ServerConfig = { ...config, disableThinking: true };
+
   const batches = batchCrops(crops, VISION_BATCH_API);
   const batchResults: VisionBatchResult[] = [];
 
@@ -602,7 +636,7 @@ export async function translateWithServerVision(
     const calls: LlmRunInfo[] = [];
     const maxTokens = resolveOutputCap(batch.count);
 
-    let response = await callServer(systemPrompt, userPrompt, config, {
+    let response = await callServer(systemPrompt, userPrompt, visionConfig, {
       schema,
       schemaName: "manga_translation",
       calls,
@@ -627,7 +661,7 @@ export async function translateWithServerVision(
       );
 
       // One correction retry with the same images; crops are never regenerated.
-      response = await callServer(systemPrompt, userPrompt, config, {
+      response = await callServer(systemPrompt, userPrompt, visionConfig, {
         schema,
         schemaName: "manga_translation",
         startMode: response.format,

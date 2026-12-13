@@ -2,6 +2,8 @@ import { describe, it, expect } from "bun:test";
 import { ModelType, prebuiltAppConfig } from "@mlc-ai/web-llm";
 import {
   DefaultConfig,
+  defaultLlmModelId,
+  llmModelDef,
   LOCAL_VISION_ENABLED,
   localVisionAvailable,
   normalizeLlmModel,
@@ -114,13 +116,20 @@ describe("Local LLM model list ↔ installed WebLLM", () => {
     }
   });
 
-  it("the shipped Qwen3.5-4B row is vision-capable", () => {
+  it("keeps the vision-first Qwen3-VL row registered for a future re-enable", () => {
     const shipped = wllamaModels.find(
-      (m) => m.id === "Qwen3.5-4B-Q3_K_M-GGUF",
+      (m) => m.id === "Qwen3-VL-2B-Instruct-Q4_K_M-GGUF",
     )!;
     expect(shipped.vision).toBe(true);
     expect(shipped.mmprojFile).toBe("mmproj-F16.gguf");
-    expect(shipped.mmprojBytes).toBe(672423616);
+    expect(shipped.mmprojBytes).toBe(819395232);
+    // Qwen3.5-4B is the default text row again; it must not declare a
+    // projector while local vision is disabled (the GGUF runs without one).
+    const textModel = wllamaModels.find(
+      (m) => m.id === "Qwen3.5-4B-Q3_K_M-GGUF",
+    )!;
+    expect(textModel.vision).toBeUndefined();
+    expect(textModel.mmprojFile).toBeUndefined();
   });
 
   it("keeps Phi-3.5-vision in the registry for a future WebLLM re-enable", () => {
@@ -142,16 +151,25 @@ describe("Local LLM model list ↔ installed WebLLM", () => {
     expect(normalizeLlmModel(webllmVlm.id)).toBe(requireLlmModels()[0].id);
     expect(localVisionAvailable(webllmVlm.id)).toBe(false);
 
-    // Firefox/wllama: the VLM row is selectable and its vision path is live.
+    // Firefox/wllama: local vision is disabled too, so a stored Qwen3-VL id
+    // falls back to the default text model instead of becoming active.
     withFirefoxUserAgent(() => {
-      expect(normalizeLlmModel(wllamaVlm.id)).toBe(wllamaVlm.id);
-      expect(localVisionAvailable(wllamaVlm.id)).toBe(true);
+      expect(normalizeLlmModel(wllamaVlm.id)).toBe(requireLlmModels()[0].id);
+      expect(localVisionAvailable(wllamaVlm.id)).toBe(false);
       expect(localVisionAvailable(webllmVlm.id)).toBe(false);
     });
 
     expect(normalizeLlmModel("not-a-real-model")).toBe(
       requireLlmModels()[0].id,
     );
+  });
+
+  it("defaults Firefox to the text Qwen3.5-4B row, not a hidden VLM", () => {
+    withFirefoxUserAgent(() => {
+      const id = defaultLlmModelId();
+      expect(id).toBe("Qwen3.5-4B-Q3_K_M-GGUF");
+      expect(llmModelDef(id).vision).toBeUndefined();
+    });
   });
 
   it("llmModelOverrides only patches real WebLLM ids", () => {

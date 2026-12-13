@@ -16,6 +16,7 @@
     DefaultConfig,
     defaultLlmModelId,
     llmModelDef,
+    LOCAL_VISION_ENABLED,
     localVisionAvailable,
     visibleLlmModels,
   } from "@/lib/configs";
@@ -37,7 +38,7 @@
   } = $props();
 
   // A VLM row is selectable only when this build can actually run its vision
-  // path; WebLLM VLM rows stay hidden while LOCAL_VISION_ENABLED is off.
+  // path; local vision is disabled, so VLM rows stay hidden.
   const browserLlmModels = visibleLlmModels().filter(
     (m) => m.vision !== true || localVisionAvailable(m.id),
   );
@@ -311,41 +312,44 @@
     </div>
   </div>
 
-  <!-- Local vision is a wllama-only feature: WebLLM VLM rows stay disabled. -->
-  <label
-    class="flex items-start gap-3 p-3 rounded-xl border border-[var(--border-line)] bg-[var(--bg-void)] transition-colors {visionCapable
-      ? 'cursor-pointer hover:border-[var(--border-line)]/80'
-      : 'opacity-60 cursor-not-allowed'}"
-  >
-    <input
-      type="checkbox"
-      bind:checked={llmVision}
-      disabled={!visionCapable || llmDownloading}
-      class="peer sr-only"
-    />
-    <span
-      class="mt-0.5 h-4 w-4 shrink-0 rounded-[4px] border border-[var(--border-line)] bg-[var(--surface-panel)] peer-checked:bg-[var(--accent-cyan)] peer-checked:border-[var(--accent-cyan)] transition-all flex items-center justify-center"
+  <!-- Local vision is disabled for now (LOCAL_VISION_ENABLED): VLM rows stay
+       hidden, so this toggle is only rendered after a future re-enable. -->
+  {#if LOCAL_VISION_ENABLED}
+    <label
+      class="flex items-start gap-3 p-3 rounded-xl border border-[var(--border-line)] bg-[var(--bg-void)] transition-colors {visionCapable
+        ? 'cursor-pointer hover:border-[var(--border-line)]/80'
+        : 'opacity-60 cursor-not-allowed'}"
     >
-      <Check
-        size={11}
-        class="text-[#05040b] scale-0 peer-checked:scale-100 transition-transform stroke-[3]"
+      <input
+        type="checkbox"
+        bind:checked={llmVision}
+        disabled={!visionCapable || llmDownloading}
+        class="peer sr-only"
       />
-    </span>
-    <span>
-      <span class="text-xs font-medium text-[var(--text-primary)]">
-        Enable Vision Mode
+      <span
+        class="mt-0.5 h-4 w-4 shrink-0 rounded-[4px] border border-[var(--border-line)] bg-[var(--surface-panel)] peer-checked:bg-[var(--accent-cyan)] peer-checked:border-[var(--accent-cyan)] transition-all flex items-center justify-center"
+      >
+        <Check
+          size={11}
+          class="text-[#05040b] scale-0 peer-checked:scale-100 transition-transform stroke-[3]"
+        />
       </span>
-      <span class="block text-[10px] text-[var(--text-dim)] font-normal leading-snug mt-0.5">
-        {#if visionCapable}
-          Reads page crops directly instead of OCR text. Downloads the
-          {Math.round((selectedDef.mmprojBytes ?? 0) / 1024 / 1024)} MB
-          multimodal projector.
-        {:else}
-          Select a vision-capable GGUF model to enable this.
-        {/if}
+      <span>
+        <span class="text-xs font-medium text-[var(--text-primary)]">
+          Enable Vision Mode
+        </span>
+        <span class="block text-[10px] text-[var(--text-dim)] font-normal leading-snug mt-0.5">
+          {#if visionCapable}
+            Reads page crops directly instead of OCR text. Downloads the
+            {Math.round((selectedDef.mmprojBytes ?? 0) / 1024 / 1024)} MB
+            multimodal projector.
+          {:else}
+            Select a vision-capable GGUF model to enable this.
+          {/if}
+        </span>
       </span>
-    </span>
-  </label>
+    </label>
+  {/if}
 
   {#if !llmDone}
     <button

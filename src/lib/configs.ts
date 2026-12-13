@@ -351,18 +351,16 @@ export const DefaultConfig = {
     {
       id: "Qwen3.5-4B-Q3_K_M-GGUF",
       label: "Qwen3.5-4B",
-      desc: "Balanced — speed and quality for most manga. Vision-capable with the optional projector.",
+      // Text-only row again while local vision is disabled: the GGUF works as
+      // an LLM without its projector, and this is the Firefox build's default.
+      desc: "Balanced — speed and quality for most manga.",
       vram: "~2.1 GB",
       weightMb: 2187,
       engine: "wllama",
       browsers: ["firefox"],
-      vision: true,
       repo: env.ggufModelRepo,
       file: "Qwen3.5-4B-Q3_K_M.gguf",
       bytes: 2293388448,
-      mmprojRepo: env.ggufModelRepo,
-      mmprojFile: "mmproj-F16.gguf",
-      mmprojBytes: 672423616,
     },
     {
       id: "Qwen3-VL-2B-Instruct-Q4_K_M-GGUF",
@@ -581,7 +579,9 @@ export function llmModelDef(id?: string | null): LlmModelDef {
 }
 
 export function defaultLlmModelId(): string {
-  return llmModelDef(null).id;
+  // Skip rows this build cannot actually run (e.g. VLM rows while local
+  // vision is disabled), so the first pick is always selectable.
+  return normalizeLlmModel(null);
 }
 
 /**
@@ -595,12 +595,25 @@ export function requireLlmModels(): LlmModelDef[] {
 }
 
 /**
+ * Local vision is hidden and disabled for now (2026-12-13), matching `main`.
+ * WebLLM's VLM path was unstable in testing, and wllama's multimodal path is
+ * not proven on Firefox for the shipped Qwen VLMs (upstream tests cover other,
+ * smaller models). API `serverVision` and Gemini image translation are
+ * unaffected. The implementation (`translateLocalVision()`, crop batching,
+ * merge) is kept intact so re-enabling only means flipping this flag and
+ * restoring the checkbox; `sync:llm-vision` keeps its persisted value.
+ */
+export const LOCAL_VISION_ENABLED = false;
+
+/**
  * True when this build can run image input for the given model right now.
- * WebLLM vision stays behind `LOCAL_VISION_ENABLED` (off); wllama vision is
- * offered wherever the VLM row ships (the Firefox build) and needs the
+ * While `LOCAL_VISION_ENABLED` is off this is false for every local engine, so
+ * stored VLM ids fall back and a stale `sync:llm-vision` cannot start a crop
+ * run. When re-enabled, wllama rows additionally need the Firefox build and a
  * multimodal projector file declared on the row.
  */
 export function localVisionAvailable(id: string | null | undefined): boolean {
+  if (!LOCAL_VISION_ENABLED) return false;
   const def = (DefaultConfig.llmModels as LlmModelDef[]).find(
     (m) => m.id === id,
   );
@@ -613,7 +626,7 @@ export function localVisionAvailable(id: string | null | undefined): boolean {
       !!def.mmprojFile
     );
   }
-  return LOCAL_VISION_ENABLED;
+  return true;
 }
 
 /**
@@ -621,33 +634,20 @@ export function localVisionAvailable(id: string | null | undefined): boolean {
  * - Known selectable ids pass through untouched.
  * - Falsy, unknown, or deprecated ids fall back to the default LLM model.
  * - A VLM id is selectable only when this build can actually run its vision
- *   path (wllama on Firefox, or WebLLM while `LOCAL_VISION_ENABLED` is on),
- *   so a stored WebLLM VLM id from a pre-disable profile cannot masquerade
- *   as an active vision model.
+ *   path (`localVisionAvailable()`), so a stored VLM id from a pre-disable
+ *   profile cannot masquerade as an active vision model.
  */
 export function normalizeLlmModel(id: string | null | undefined): string {
   const selectable = requireLlmModels();
-  if (
-    id &&
-    selectable.some(
-      (m) => m.id === id && (m.vision !== true || localVisionAvailable(m.id)),
-    )
-  ) {
+  const canSelect = (m: LlmModelDef) =>
+    m.vision !== true || localVisionAvailable(m.id);
+  if (id && selectable.some((m) => m.id === id && canSelect(m))) {
     return id;
   }
-  return selectable[0].id;
+  return (selectable.find(canSelect) ?? selectable[0]).id;
 }
 
 /** True only for the known models whose upstream `model_type` is a VLM. */
 export function modelSupportsVision(id: string | null | undefined): boolean {
   return DefaultConfig.llmModels.some((m) => m.id === id && m.vision === true);
 }
-
-/**
- * WebLLM local vision is hidden and disabled for now (2026-12-01). wllama
- * vision is not governed by this flag: `localVisionAvailable()` enables it
- * per engine. The implementation (`translateLocalVision()`, crop batching,
- * merge) is kept intact so re-enabling WebLLM only means flipping this flag
- * and restoring its checkbox; `sync:llm-vision` keeps its persisted value.
- */
-export const LOCAL_VISION_ENABLED = false;

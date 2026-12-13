@@ -3,6 +3,7 @@
     DefaultConfig,
     defaultLlmModelId,
     llmModelDef,
+    LOCAL_VISION_ENABLED,
     localVisionAvailable,
     visibleLlmModels,
   } from "@/lib/configs";
@@ -250,8 +251,8 @@
                 // Keep the current pick visible so the dropdown never shows
                 // "Select model" for a saved value the user cannot see.
                 m.id === llmModel ||
-                // Hide VLM rows the active engine cannot run (WebLLM vision
-                // stays disabled), while wllama VLM rows remain selectable.
+                // Hide VLM rows the active engine cannot run. Local vision is
+                // disabled, so no VLM row is offered.
                 ((m.vision !== true || localVisionAvailable(m.id)) &&
                   !(hasShaderF16 === false && m.requiresFeature === "shader-f16")),
             )
@@ -324,7 +325,7 @@
         <p class="text-[10px] text-rose-400 mt-1">{deletingLlmError}</p>
       {/if}
 
-      {#if llmModelDef(llmModel).vision === true}
+      {#if LOCAL_VISION_ENABLED && llmModelDef(llmModel).vision === true}
         <label
           class="flex items-start gap-3 p-2.5 rounded-lg border border-[var(--border-line)] bg-[var(--bg-void)] transition-colors {visionCapable
             ? 'cursor-pointer hover:border-[var(--border-line)]/80'
@@ -506,7 +507,8 @@
         Enable Vision Mode
         <span class="block text-[10px] text-[var(--text-dim)] font-normal leading-snug mt-0.5">
           Sends bubble crops to your server instead of OCR text. Only enable if the
-          selected server model accepts image input.
+          selected server model accepts image input. Vision requests always skip
+          reasoning tokens so the batch budget goes to the answer.
         </span>
       </span>
     </label>

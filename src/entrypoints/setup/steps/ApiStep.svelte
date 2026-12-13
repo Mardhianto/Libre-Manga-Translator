@@ -450,7 +450,8 @@
         Enable Vision Mode
         <span class="block text-[10px] text-[var(--text-dim)] font-normal leading-snug mt-0.5">
           Sends bubble crops to your server instead of OCR text. Only enable if the
-          selected server model accepts image input.
+          selected server model accepts image input. Vision requests always skip
+          reasoning tokens so the batch budget goes to the answer.
         </span>
       </span>
     </label>
