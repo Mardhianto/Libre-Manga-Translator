@@ -49,6 +49,60 @@ test("setup page loads and mounts Svelte 5 wizard", async () => {
   await expect(container.first()).toBeVisible();
 });
 
+test("background answers cache probes while the offscreen document is alive", async () => {
+  let [background] = context.serviceWorkers();
+  if (!background) {
+    background = await context.waitForEvent("serviceworker", { timeout: 10000 });
+  }
+  const extensionId = background.url().split("/")[2];
+
+  const page = await context.newPage();
+  await page.goto(`chrome-extension://${extensionId}/setup.html`);
+
+  // Regression: an async runtime.onMessage listener in the offscreen page
+  // returns a Promise for every broadcast and claims the response channel,
+  // so IS_MODEL_CACHED was answered with "Unknown offscreen message" and the
+  // sidebar fell back to its page-partition probe (always "needs download").
+  const result = await page.evaluate(async () => {
+    const anyChrome = (globalThis as any).chrome;
+    const repo = "lmt-e2e/cache-probe";
+    const filename = "probe.onnx";
+    const url = `https://huggingface.co/${repo}/resolve/main/${filename}`;
+
+    const cache = await caches.open(repo);
+    await cache.put(url, new Response(new Uint8Array(2048).fill(1)));
+
+    // The mode watcher creates the offscreen inference document; the probe
+    // must still reach the background once that listener exists.
+    await anyChrome.storage.sync.set({ "current-mode": "gemini" });
+    let hasOffscreen = false;
+    for (let i = 0; i < 50; i++) {
+      const contexts = await anyChrome.runtime.getContexts({});
+      hasOffscreen = contexts.some(
+        (c: any) => c.contextType === "OFFSCREEN_DOCUMENT",
+      );
+      if (hasOffscreen) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+
+    try {
+      const res = await anyChrome.runtime.sendMessage({
+        type: "IS_MODEL_CACHED",
+        data: { entries: [{ repo, path: filename }] },
+      });
+      return { hasOffscreen, res };
+    } catch (err) {
+      return { hasOffscreen, error: String(err) };
+    } finally {
+      await caches.delete(repo);
+    }
+  });
+
+  expect(result.hasOffscreen).toBe(true);
+  expect(result.error).toBeUndefined();
+  expect(result.res).toEqual({ results: [true] });
+});
+
 test("popup page renders and displays UI controls", async () => {
   let [background] = context.serviceWorkers();
   if (!background) {

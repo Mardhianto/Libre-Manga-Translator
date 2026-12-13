@@ -1225,15 +1225,22 @@ export default defineContentScript({
       ui.mount();
     });
 
-    browser.runtime.onMessage.addListener(async (msg, _, sendResponse) => {
+    // Not async: an async runtime.onMessage listener returns a Promise for
+    // every message and claims the response channel, preventing the
+    // background from answering unrelated requests (MDN runtime.onMessage).
+    browser.runtime.onMessage.addListener((msg, _, sendResponse) => {
       // Test Regex from popup settings to show live result
       if (msg.type === "TEST_REGEX_RULE") {
-        getSiteRule([msg.data.rule]).then((result) =>
-          sendResponse({
-            context: result,
-            raw: { title: document.title, path: window.location.pathname },
-          }),
-        );
+        getSiteRule([msg.data.rule])
+          .then((result) =>
+            sendResponse({
+              context: result,
+              raw: { title: document.title, path: window.location.pathname },
+            }),
+          )
+          .catch((err) =>
+            sendResponse({ error: (err as Error)?.message ?? String(err) }),
+          );
 
         return true;
       }
